@@ -157,6 +157,10 @@ item_quiet() {
 
 item_order() {
     local source=${FILPIZLONATOR:-$here/../llvm/lib/Transforms/Instrumentation/FilPizlonator.cpp} statements
+    [ -f "$source" ] || {
+        echo "review_test.sh: no $source: set FILPIZLONATOR to FilPizlonator.cpp, or run from a checkout" >&2
+        exit 2
+    }
     # The statements (text up to each ';', '{' or '}') that call checkOrderNumber more than once.
     statements=$(tr '\n' ' ' < "$source" | tr ';{}' '[\n*]' | grep -cE 'checkOrderNumber\(.*checkOrderNumber\(' || true)
     local calls verdict=PASS
