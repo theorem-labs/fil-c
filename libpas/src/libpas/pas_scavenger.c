@@ -55,7 +55,12 @@
 
 static const bool verbose = false;
 
+#if FILC_OSSV
+/* The scavenger is a thread: the OSS Verify runtime, in Fil-C's one-thread mode from the start, has none. */
+bool pas_scavenger_is_enabled = false;
+#else
 bool pas_scavenger_is_enabled = true;
+#endif
 bool pas_scavenger_shutdown_enabled = true;
 bool pas_scavenger_eligibility_notification_has_been_deferred = false;
 pas_scavenger_state pas_scavenger_current_state = pas_scavenger_state_no_thread;

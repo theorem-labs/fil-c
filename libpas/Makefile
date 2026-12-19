@@ -203,6 +203,19 @@ include common.mk
 MAINCFLAGS = -g -O3 -W -Werror -fno-strict-aliasing
 FILCFLAGS = -O3 -g -W -Werror -MD
 
+# The OSS Verify runtime (OSSV-1385): with FILC_OSSV=1, every object of libpizlo.a is compiled with
+# -DFILC_OSSV=1 (src/libpas/pas_config.h says what it changes), at -Os, with one section per function
+# and per data object. filc_crt.o, filc_mincrt.o and the test objects keep their flags. The build
+# cookie below holds the value, so a change of it rebuilds every object.
+FILC_OSSV ?=
+ifeq ($(FILC_OSSV),1)
+FILC_OSSV_FLAGS = -DFILC_OSSV=1 -Os -ffunction-sections -fdata-sections
+else ifneq ($(FILC_OSSV),)
+$(error FILC_OSSV must be 1 or empty, not '$(FILC_OSSV)')
+else
+FILC_OSSV_FLAGS =
+endif
+
 MAINSRC = ../filc/main/main.c
 FILSRCS = $(wildcard ../filc/src/*.c)
 
@@ -255,7 +268,7 @@ FILPIZLOOBJS = $(patsubst %.c,$(BUILDDIR)/fil-pizlo-%.o,$(notdir $(FILSRCS)))
 # executes even under `make -n`, so a dry run can still delete $(BUILDDIR)
 # when the cookie mismatches.
 FILC_BUILD_COOKIE = $(BUILDDIR)/filc_cookie_1.txt
-FILC_BUILD_COOKIE_STAMP := $(shell hostname):$(CURDIR) ::: $(abspath $(FILC_OUTPUT_ROOT)) ::: $(abspath $(FILC_CLANG))
+FILC_BUILD_COOKIE_STAMP := $(shell hostname):$(CURDIR) ::: $(abspath $(FILC_OUTPUT_ROOT)) ::: $(abspath $(FILC_CLANG)) ::: ossv=$(FILC_OSSV)
 
 ifneq ($(shell cat $(FILC_BUILD_COOKIE) 2>/dev/null),$(FILC_BUILD_COOKIE_STAMP))
 ifneq ($(wildcard $(BUILDDIR)/*),)
@@ -303,13 +316,13 @@ $(FILC_LIB_DIR)/libpizlo.a: $(PASPIZLOSTATICOBJS) $(FILPIZLOOBJS) | $(FILC_LIB_D
 	ar cr $@ $(PASPIZLOSTATICOBJS) $(FILPIZLOOBJS)
 
 $(BUILDDIR)/pas-pizlo-release-%.o: src/libpas/%.c | $(BUILDDIR)
-	$(PASCC) $(PASCFLAGS) -c -o $@ $< -DPAS_FILC=1
+	$(PASCC) $(PASCFLAGS) $(FILC_OSSV_FLAGS) -c -o $@ $< -DPAS_FILC=1
 
 $(BUILDDIR)/pas-pizlo-test-%.o: src/libpas/%.c | $(BUILDDIR)
 	$(PASCC) $(PASCFLAGS) -c -o $@ $< -DPAS_FILC=1 -DENABLE_PAS_TESTING=1
 
 $(BUILDDIR)/fil-pizlo-%.o: ../filc/src/%.c $(FILC_CLANG) | $(BUILDDIR)
-	$(FILCC) $(FILCFLAGS) -c -o $@ $<
+	$(FILCC) $(FILCFLAGS) $(FILC_OSSV_FLAGS) -c -o $@ $<
 
 $(BUILDDIR)/pas-pizlo-release-%.o: src/libpas/%.S | $(BUILDDIR)
 	$(PASASM) $(PASASMFLAGS) -c -o $@ $<

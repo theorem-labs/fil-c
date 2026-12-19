@@ -343,13 +343,36 @@ static const char *getLDMOption(const llvm::Triple &T, const ArgList &Args) {
   }
 }
 
+// Whether the last of -pie and -no-pie is -no-pie (the last one wins).
+static bool getLastPIEFlagIsNoPIE(const ArgList &Args) {
+  const Arg *A = Args.getLastArg(options::OPT_pie, options::OPT_no_pie);
+  return A && A->getOption().matches(options::OPT_no_pie);
+}
+
+// On riscv64, -static with -no-pie as the last of -pie and -no-pie (and no -static-pie): a static
+// executable at a fixed address (ELF type EXEC), linked with crt1.o, as upstream clang makes it. OSS
+// Verify links its fuzz targets this way (OSSV-1385). Its global variables then lie below 4GB:
+// filc_call_syscall_with_guarded_ptr passes an ioctl argument with no capability to the kernel only
+// below the image (raw_syscall_arg_bound). Other targets keep turning -static into -static-pie
+// (getStaticPIE).
+static bool getStaticNoPIE(const ArgList &Args, const ToolChain &TC) {
+  return TC.getTriple().getArch() == llvm::Triple::riscv64 &&
+         Args.hasArg(options::OPT_static) && !Args.hasArg(options::OPT_static_pie) &&
+         getLastPIEFlagIsNoPIE(Args);
+}
+
 static bool getStaticPIE(const ArgList &Args, const ToolChain &TC) {
   // We turn -static into -static-pie to ensure that global variables are mapped above the low
   // 4GB. This is necessary for filc_call_syscall_with_guarded_ptr to work right without using a
   // smaller min_address setting (and if we use a smaller min_address setting then ioctls like
   // CDROM_DRIVE_STATUS, CDSL_CURRENT stop working because CDSL_CURRENT is INT_MAX).
+  // The last of -pie and -no-pie wins: -static -no-pie -pie is -static-pie. On riscv64, -static
+  // with -no-pie last asks for a plain static executable instead (getStaticNoPIE); on other targets,
+  // and with -static-pie, -no-pie last is an error.
+  if (getStaticNoPIE(Args, TC))
+    return false;
   bool HasStaticPIE = Args.hasArg(options::OPT_static_pie) || Args.hasArg(options::OPT_static);
-  if (HasStaticPIE && Args.hasArg(options::OPT_no_pie)) {
+  if (HasStaticPIE && getLastPIEFlagIsNoPIE(Args)) {
     const Driver &D = TC.getDriver();
     const llvm::opt::OptTable &Opts = D.getOpts();
     StringRef StaticPIEName = Opts.getOptionName(options::OPT_static_pie);
@@ -359,8 +382,8 @@ static bool getStaticPIE(const ArgList &Args, const ToolChain &TC) {
   return HasStaticPIE;
 }
 
-static bool getStatic(const ArgList &Args) {
-  return false;
+static bool getStatic(const ArgList &Args, const ToolChain &TC) {
+  return getStaticNoPIE(Args, TC);
 }
 
 void tools::gnutools::StaticLibTool::ConstructJob(
@@ -580,7 +603,7 @@ void tools::gnutools::Linker::ConstructJob(Compilation &C, const JobAction &JA,
     IsStatic = true;
   } else {
     IsStaticPIE = getStaticPIE(Args, ToolChain);
-    IsStatic = getStatic(Args);
+    IsStatic = getStatic(Args, ToolChain);
   }
   const bool HasCRTBeginEndFiles =
       ToolChain.getTriple().hasEnvironment() ||

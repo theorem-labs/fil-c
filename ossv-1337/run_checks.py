@@ -81,7 +81,14 @@ def main():
     parser.add_argument("--project", default="cjson")
     parser.add_argument("--target", default="cjson_read_fuzzer")
     parser.add_argument("--out", type=pathlib.Path, help="also write the results as JSON here")
+    parser.add_argument("--stance", default=check_binaries.STANCE, choices=syscall_shapes.STANCES,
+                        help="check 2's abort stance (default: check_binaries.STANCE, the one binary_checks uses); "
+                             "'abort' reads a SIGABRT the run sends itself as a modeled end. A test aid only "
+                             "(OSSV-1385): OSS Verify's check 2 runs seed inputs, which must not abort, so it "
+                             "keeps the statements' default")
     options = parser.parse_args()
+    # check_binaries.system_calls reads its module's STANCE when it runs.
+    check_binaries.STANCE = options.stance
 
     binary = options.binary.resolve()
     quiet = options.quiet.resolve() if options.quiet else None
@@ -96,6 +103,7 @@ def main():
     else:
         print(f"model: {model}", flush=True)
     print(f"MODEL_COMMIT of syscall_shapes: {syscall_shapes.MODEL_COMMIT}", flush=True)
+    print(f"abort stance of check 2: {check_binaries.STANCE}", flush=True)
     print(f"stale (binary_isa): {isa_stale or '(not stale)'}", flush=True)
     print(f"stale (syscall_shapes): {shape_stale or '(not stale)'}", flush=True)
 

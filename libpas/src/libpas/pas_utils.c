@@ -113,8 +113,18 @@ unsigned pas_pair_lock_word;
 
 pas_system_thread_id pas_panicking_thread = PAS_NULL_SYSTEM_THREAD_ID;
 
+#if FILC_OSSV
+/* The OSS Verify runtime (OSSV-1385): a panic exits with status 42 and writes nothing, as a Fil-C panic
+   does there (filc_start_panicking). That holds for pas_panic too: every PAS_ASSERT, a recursive panic, a
+   failed allocation of the runtime's own memory. */
+#define PAS_OSSV_PANIC_EXIT() _exit(42)
+#else
+#define PAS_OSSV_PANIC_EXIT() do { } while (0)
+#endif
+
 void pas_panic(const char* format, ...)
 {
+    PAS_OSSV_PANIC_EXIT();
     static const bool fast_panic = false;
     pas_system_thread_id my_thread = pas_get_current_system_thread_id();
     for (;;) {
@@ -158,6 +168,7 @@ PAS_NEVER_INLINE void pas_report_assertion_failed(
 
 void pas_assertion_failed_no_inline(const char* filename, int line, const char* function, const char* expression)
 {
+    PAS_OSSV_PANIC_EXIT();
     pas_log("[%d] pas assertion failed: ", pas_getpid());
     pas_log("%s:%d: %s: assertion %s failed.\n", filename, line, function, expression);
     pas_crash_with_info_impl((uint64_t)filename, (uint64_t)line, (uint64_t)function, (uint64_t)expression, 0xbeefbff0, 42, 1337);
@@ -165,6 +176,7 @@ void pas_assertion_failed_no_inline(const char* filename, int line, const char* 
 
 void pas_assertion_failed_no_inline_with_extra_detail(const char* filename, int line, const char* function, const char* expression, uint64_t extra)
 {
+    PAS_OSSV_PANIC_EXIT();
     pas_log("[%d] pas assertion failed (with extra detail): ", pas_getpid());
     pas_log("%s:%d: %s: assertion %s failed. Extra data: %" PRIu64 ".\n", filename, line, function, expression, extra);
     pas_crash_with_info_impl((uint64_t)filename, (uint64_t)line, (uint64_t)function, (uint64_t)expression, extra, 1337, 0xbeef0bff);

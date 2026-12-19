@@ -181,5 +181,13 @@
 #define PAS_USE_SPINLOCKS                1
 #endif
 
+/* The OSS Verify runtime (OSSV-1385). libpas/Makefile with FILC_OSSV=1 compiles the runtime with
+   -DFILC_OSSV=1: it starts in Fil-C's one-thread mode, every panic (a Fil-C panic, pas_panic, a failed
+   PAS_ASSERT) exits with status 42 at once and writes nothing, and it reads no environment variable, so
+   each setting keeps the value it was built with. */
+#ifndef FILC_OSSV
+#define FILC_OSSV 0
+#endif
+
 #endif /* PAS_CONFIG_H */
 

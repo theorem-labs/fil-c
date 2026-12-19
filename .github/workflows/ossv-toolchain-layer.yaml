@@ -1,0 +1,271 @@
+# OSSV-1385: the toolchain layer of OSS Verify (/opt/filc: the Fil-C clang, its resource directory, the libc++
+# headers, the riscv64 pizfix, filc.cfg and SOURCE), made twice from one commit of this repository and compared.
+#
+# It runs on a push of a tag ossv-layer-*, for the tagged commit, and on workflow_dispatch, for the commit given (40 hex
+# digits). It never runs on a push of a branch: a run takes two runners for hours (below). Its jobs:
+#
+#   build (a), build (b)  two runners (ubuntu-24.04) of their own. Each checks out the commit (only the directories
+#                         that build_riscv64.sh and ossv/ read), installs the riscv64 cross binutils, headers and
+#                         libgcc, and runs ossv/ci-build-layer.sh: build_riscv64.sh with FILC_OSSV=1 and the steps of
+#                         the layer
+#                         (clang, X86 and RISCV, without lld; compiler_rt os_include yolomusl yolounwind runtime
+#                         usermusl cxx), then ossv/make-toolchain-layer.sh. Each uploads the artifact layer-a or
+#                         layer-b: filc-layer.tar.gz, its SHA-256 (filc-layer.tar.gz.sha256), and host.txt, the runner
+#                         image and the versions of the tools that the layer's bytes depend on.
+#   compare               fails unless the two layers are the same bytes. When they differ, it prints the entries and
+#                         the files that differ (ossv/compare-toolchain-layers.sh: tar's list and the SHA-256 of each
+#                         file) and the two host.txt.
+#   publish               for a tag alone, after compare passed: the layer as an image of one layer (crane append onto
+#                         an empty OCI base: the layer's blob is filc-layer.tar.gz itself), made in a registry on the
+#                         runner, checked, then copied by its digest to ghcr.io/theorem-labs/fil-c-toolchain-riscv64
+#                         with the tag's name as its tag. The package is public, as this repository is.
+#
+# What a build job needs, from ossv-1385/ci_rehearsal.sh on 2026-12-19: ossv/ci-build-layer.sh twice, each in a new
+# ubuntu:24.04 container with 56 CPUs of an Intel Xeon 6985P-C; the two layers were the same bytes.
+#   time   the step clang: 137 to 143 CPU minutes (280 to 291 s with 56 CPUs); the other steps: 4.3 CPU minutes (55 s,
+#          some of it serial); make-toolchain-layer.sh: 75 s on one CPU. A runner of a private repository has 2 vCPUs
+#          (two threads of one core), so about 70 minutes for clang at this machine's speed per CPU, and 1.5 to 2
+#          times that on the runner's slower CPUs: 1.5 to 2.5 hours for the job, under GitHub's limit of 6 hours
+#          (timeout-minutes: 330). A runner of a public repository has 4 vCPUs: about half that.
+#   memory 2.5 GB at most in one process (the static link of clang, alone at the end); the runner has 7 GB.
+#   disk   2.3 GB of checkout (1.6 GB of files and .git), 1.6 GB of build, 87 MB of layer and up to 0.5 GB while
+#          make-toolchain-layer.sh stages it: about 4.5 GB of the runner's 14 GB, so the job frees no disk.
+#
+# Each action is pinned by its full commit SHA, as in OSS Verify's workflows. permissions is empty at the top; each job
+# asks for what it needs.
+
+name: OSS Verify toolchain layer
+
+on:
+  push:
+    tags:
+      - 'ossv-layer-*'
+  workflow_dispatch:
+    inputs:
+      commit:
+        description: 'The commit to build the layer from: its full SHA (40 hex digits)'
+        required: true
+        type: string
+
+permissions: {}
+
+env:
+  # The commit to build: the dispatch's input, or the tagged commit.
+  COMMIT: ${{ inputs.commit || github.sha }}
+
+jobs:
+  build:
+    name: build (${{ matrix.copy }})
+    runs-on: ubuntu-24.04
+    # 1.5 to 2.5 hours expected (the header); GitHub stops a job at 6 hours.
+    timeout-minutes: 330
+    permissions:
+      contents: read # to check out the commit
+    strategy:
+      # Both builds run to their end, so that compare's message names the build that failed.
+      fail-fast: false
+      matrix:
+        copy: [a, b]
+    steps:
+      - name: the commit to build is a full SHA
+        run: |
+          set -euo pipefail
+          [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]] ||
+            { echo "::error::the commit must be 40 hex digits, not '$COMMIT'"; exit 1; }
+
+      # Only the directories that build_riscv64.sh reads, and ossv/: the whole tree is 8.8 GB, these 1.6 GB. With
+      # sparse-checkout, the fetch skips the blobs of the other paths (--filter=blob:none).
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (sha-pinned)
+        with:
+          ref: ${{ env.COMMIT }}
+          fetch-depth: 1
+          persist-credentials: false
+          sparse-checkout: |
+            clang
+            cmake
+            compiler-rt
+            filc
+            libc
+            libcxx
+            libcxxabi
+            libpas
+            libunwind
+            lld
+            llvm
+            ossv
+            projects/usermusl
+            projects/yolomusl
+            runtimes
+            third-party
+            yolounwind
+
+      - name: the checkout is the commit
+        run: |
+          set -euo pipefail
+          head=$(git rev-parse HEAD)
+          [ "$head" = "$COMMIT" ] || { echo "::error::the checkout is $head, not $COMMIT"; exit 1; }
+
+      # The runner image has the rest: gcc and g++ (clang's build), clang (the riscv64 runtime, compiler-rt and the
+      # yolo musl), cmake, make, python3, ruby, binutils (ld.bfd links clang), GNU tar and gzip.
+      # The riscv64 cross binutils, the riscv64 kernel and C library headers, and the riscv64 cross libgcc, by which
+      # the host clang finds those headers (ossv/ci-build-layer.sh checks it).
+      - name: the riscv64 cross binutils, headers and libgcc
+        run: |
+          set -euo pipefail
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends binutils-riscv64-linux-gnu linux-libc-dev-riscv64-cross \
+            libc6-dev-riscv64-cross libgcc-13-dev-riscv64-cross
+
+      - name: build the layer
+        run: ossv/ci-build-layer.sh "$RUNNER_TEMP/layer"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2 (sha-pinned)
+        with:
+          name: layer-${{ matrix.copy }}
+          path: |
+            ${{ runner.temp }}/layer/filc-layer.tar.gz
+            ${{ runner.temp }}/layer/filc-layer.tar.gz.sha256
+            ${{ runner.temp }}/layer/host.txt
+          if-no-files-found: error
+          retention-days: 7
+          # The tar is gzip already.
+          compression-level: 0
+
+  compare:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read # to check out ossv/ of the commit
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1 (sha-pinned)
+        with:
+          ref: ${{ env.COMMIT }}
+          fetch-depth: 1
+          persist-credentials: false
+          sparse-checkout: ossv
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2 (sha-pinned)
+        with:
+          pattern: layer-*
+          path: ${{ runner.temp }}/layers
+
+      - name: the two layers are the same bytes
+        run: |
+          set -euo pipefail
+          d=$RUNNER_TEMP/layers
+          for copy in a b; do
+            (cd "$d/layer-$copy" && sha256sum -c --quiet filc-layer.tar.gz.sha256) ||
+              { echo "::error::the artifact layer-$copy does not hold the layer that its build made"; exit 1; }
+          done
+          if ! ossv/compare-toolchain-layers.sh "$d/layer-a/filc-layer.tar.gz" "$d/layer-b/filc-layer.tar.gz"; then
+            echo "host.txt of build (a) and of build (b):"
+            diff "$d/layer-a/host.txt" "$d/layer-b/host.txt" || true
+            echo "::error::the two builds of $COMMIT made two different layers"
+            exit 1
+          fi
+          {
+            echo "### The layer of $COMMIT"
+            echo
+            sum=$(cut -d' ' -f1 "$d/layer-a/filc-layer.tar.gz.sha256")
+            echo "filc-layer.tar.gz: sha256 \`$sum\`, the same bytes from both builds"
+            echo
+            echo '```'
+            cat "$d/layer-a/host.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # publish: the layer of a tag ossv-layer-*, as an image of one layer, by its digest. It holds packages: write, and
+  # runs only pinned actions and crane: no script of the repository. Its token goes to the push step alone.
+  publish:
+    needs: compare
+    # It runs for a push of a tag ossv-layer-* alone.
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/ossv-layer-')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      packages: write # to push the image to ghcr.io/theorem-labs/fil-c-toolchain-riscv64
+    services:
+      registry:
+        # The image of the registry of OSS Verify's toolchain-images.yaml, pinned by the same digest.
+        image: registry:2@sha256:a3d8aaa63ed8681a604f1dea0aa03f100d5895b6a58ace528858a7b332415373
+        ports:
+          - 5000:5000
+    env:
+      # go-containerregistry's crane, pinned by version and by the SHA-256 of its release archive, as in OSS Verify.
+      CRANE_VERSION: v0.22.1
+      CRANE_SHA256: 0ab7a1d6932a213aed964ce97666c3077fe691c8606413674a8b3e0b9ec4cda0
+      CRANE_ARCHIVE: go-containerregistry_Linux_x86_64.tar.gz
+      PACKAGE: ghcr.io/theorem-labs/fil-c-toolchain-riscv64
+      TAG: ${{ github.ref_name }}
+    steps:
+      # compare passed: layer-a and layer-b are the same bytes.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2 (sha-pinned)
+        with:
+          name: layer-a
+          path: ${{ runner.temp }}/layer
+
+      # crane goes into $RUNNER_TEMP/bin, and each step that runs crane puts that directory on its own PATH. No step
+      # writes GITHUB_PATH or GITHUB_ENV: this job holds packages: write.
+      - name: install crane
+        run: |
+          set -euo pipefail
+          curl -fsSL -o "$RUNNER_TEMP/$CRANE_ARCHIVE" \
+            "https://github.com/google/go-containerregistry/releases/download/$CRANE_VERSION/$CRANE_ARCHIVE"
+          echo "$CRANE_SHA256  $RUNNER_TEMP/$CRANE_ARCHIVE" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/bin"
+          tar -xzf "$RUNNER_TEMP/$CRANE_ARCHIVE" -C "$RUNNER_TEMP/bin" crane
+
+      # The image: an empty OCI base and the layer. Its one layer's blob is filc-layer.tar.gz (its digest is the
+      # tar.gz's SHA-256), its diff ID is the SHA-256 of the tar, and its configuration has no time: the same layer
+      # gives the same image digest.
+      - name: the image of the layer, in the runner's registry
+        id: made
+        run: |
+          set -euo pipefail
+          PATH="$RUNNER_TEMP/bin:$PATH"
+          [[ "$TAG" =~ ^ossv-layer-[A-Za-z0-9_.-]{1,117}$ ]] ||
+            { echo "::error::the tag '$TAG' is no tag of an image: nothing pushed"; exit 1; }
+          layer=$RUNNER_TEMP/layer/filc-layer.tar.gz
+          (cd "$RUNNER_TEMP/layer" && sha256sum -c --quiet filc-layer.tar.gz.sha256)
+          blob="sha256:$(sha256sum < "$layer" | cut -d' ' -f1)"
+          diff_id="sha256:$(gzip -dc < "$layer" | sha256sum | cut -d' ' -f1)"
+          ours="localhost:5000/${PACKAGE#ghcr.io/}"
+          made=$(crane append --oci-empty-base -f "$layer" -t "$ours:$TAG")
+          [[ "$made" =~ ^localhost:5000/[^@]+@sha256:[0-9a-f]{64}$ ]] ||
+            { echo "::error::crane gave no digest: '$made': nothing pushed"; exit 1; }
+          crane manifest "$made" | jq -e --arg blob "$blob" '.mediaType == "application/vnd.oci.image.manifest.v1+json"
+            and (.layers | length) == 1 and .layers[0].digest == $blob
+            and .layers[0].mediaType == "application/vnd.oci.image.layer.v1.tar+gzip"' > /dev/null ||
+            { echo "::error::the manifest of $made is not one OCI layer with the blob $blob: nothing pushed"; exit 1; }
+          crane config "$made" | jq -e --arg d "$diff_id" '.rootfs.diff_ids == [$d]' > /dev/null ||
+            { echo "::error::the configuration of $made has not the one diff ID $diff_id: nothing pushed"; exit 1; }
+          echo "made \`$made\`: one layer, blob $blob" | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "digest=${made#*@}" >> "$GITHUB_OUTPUT"
+
+      # The one step that gets the token (GH_TOKEN). It logs in, then fails, and pushes nothing, if the package has the
+      # tag for another digest: it never moves a tag. ghcr.io needs the login to read a private package. It copies the
+      # image of the runner's registry by its digest, and logs out.
+      - name: copy the image to ghcr.io by its digest, with the tag's name
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WANT: ${{ steps.made.outputs.digest }}
+        run: |
+          set -euo pipefail
+          PATH="$RUNNER_TEMP/bin:$PATH"
+          [[ "$WANT" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::no digest: '$WANT': nothing pushed"; exit 1; }
+          ours="localhost:5000/${PACKAGE#ghcr.io/}"
+          echo "$GH_TOKEN" | crane auth login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          trap 'crane auth logout ghcr.io' EXIT
+          if named=$(crane digest "$PACKAGE:$TAG" 2> "$RUNNER_TEMP/tag.log"); then
+            [ "$named" = "$WANT" ] ||
+              { echo "::error::$PACKAGE has the tag $TAG for $named, not for $WANT: nothing pushed"; exit 1; }
+          elif ! grep -qE 'MANIFEST_UNKNOWN|NAME_UNKNOWN' "$RUNNER_TEMP/tag.log"; then
+            cat "$RUNNER_TEMP/tag.log"
+            echo "::error::crane cannot read the tag $TAG of $PACKAGE: nothing pushed"
+            exit 1
+          fi
+          crane copy "$ours@$WANT" "$PACKAGE:$TAG"
+          pushed=$(crane digest "$PACKAGE:$TAG")
+          [ "$pushed" = "$WANT" ] || { echo "::error::ghcr.io gives $pushed for the tag $TAG, not $WANT"; exit 1; }
+          echo "pushed \`$PACKAGE@$WANT\` (tag $TAG, commit $COMMIT)" | tee -a "$GITHUB_STEP_SUMMARY"

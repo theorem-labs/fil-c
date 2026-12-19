@@ -405,8 +405,18 @@ static filc_ptr user_auxv;
 
 static bool is_initialized = false; /* Useful for assertions. */
 
+#if FILC_OSSV
+/* Marks libpizlo.a as the OSS Verify runtime: ossv/make-toolchain-layer.sh packs no libpizlo.a without
+   this symbol. */
+PAS_API const char filc_ossv_build[] = "FILC_OSSV=1";
+
+/* The OSS Verify runtime: a panic exits with status 42 and writes nothing. */
+bool filc_exit_on_panic = true;
+bool filc_quiet_panic = true;
+#else
 bool filc_exit_on_panic = false;
 bool filc_quiet_panic = false;
+#endif
 bool filc_dump_errnos = false;
 bool filc_dump_exceptions = false;
 bool filc_dump_dlopens = false;
@@ -416,7 +426,13 @@ bool filc_verbose_stop_the_world = false;
 unsigned filc_dump_heap_on_signal = 0;
 unsigned filc_dump_stacks_on_signal = 0;
 
+#if FILC_OSSV
+/* The OSS Verify runtime starts in the one-thread mode: what filc_select_one_thread_mode() sets is
+   set from the start, here, in pas_scavenger.c and in pas_page_malloc.c. */
+bool filc_one_thread_mode = true;
+#else
 bool filc_one_thread_mode = false;
+#endif
 
 void filc_select_one_thread_mode(void)
 {
@@ -4315,6 +4331,13 @@ PAS_NEVER_INLINE PAS_NO_RETURN void filc_check_aligned_access_fail(
 
 filc_panic_context* filc_start_panicking(void)
 {
+#if FILC_OSSV
+    /* The OSS Verify runtime (OSSV-1385): every Fil-C panic starts here (panic_impl and the check
+       failures call this first), and exits with status 42 at once. It builds no report: that would
+       allocate, and a failure there would end in pas_panic (which also exits with 42 and writes
+       nothing there). */
+    _exit(42);
+#endif
     filc_assert_my_thread_is_entered();
 
     pas_system_thread_id current_thread = pas_get_current_system_thread_id();
@@ -15381,6 +15404,34 @@ char* filc_thread_get_end_of_space_with_guard_page_with_size(filc_thread* my_thr
     return (char*)result.result + size;
 }
 
+#if !PAS_COSMO
+/* The ELF header of the image that holds the runtime: the lowest address of a static executable. lld
+   and GNU ld define it when the headers are in a loaded segment, as they are by default. */
+extern const char __ehdr_start[] __attribute__((weak));
+#endif /* !PAS_COSMO */
+
+/* The bound under which filc_call_syscall_with_guarded_ptr passes a value with no capability to the
+   kernel as it is: no memory of the program lies below it. That is min_address when the image lies
+   above it (a PIE, a shared libpizlo, or cosmo). A static executable at a fixed address (clang -static
+   -no-pie, OSSV-1385) lies below min_address, from __ehdr_start up (lld's riscv64 image base is
+   0x10000), and its brk heap follows it. Linux maps nothing below vm.mmap_min_addr, 0x10000 by
+   default, so the bound is then the lower of __ehdr_start and 0x10000. If __ehdr_start is undefined
+   (0), the bound is 0x10000. */
+static uintptr_t raw_syscall_arg_bound(uintptr_t min_address)
+{
+#if PAS_COSMO
+    return min_address;
+#else /* PAS_COSMO -> so !PAS_COSMO */
+    static const uintptr_t mmap_min_address = 0x10000;
+    uintptr_t image_start = (uintptr_t)__ehdr_start;
+    if (image_start >= min_address)
+        return min_address;
+    if (!image_start)
+        return pas_min_uintptr(mmap_min_address, min_address);
+    return pas_min_uintptr(image_start, mmap_min_address);
+#endif /* PAS_COSMO -> so end of !PAS_COSMO */
+}
+
 void filc_call_syscall_with_guarded_ptr(filc_thread* my_thread,
                                         filc_ptr arg_ptr,
                                         void (*syscall_callback)(void* guarded_arg,
@@ -15391,7 +15442,7 @@ void filc_call_syscall_with_guarded_ptr(filc_thread* my_thread,
 
     /* We get away with this because we're always either dynamically linked or we use -static-pie.
        Gnu.cpp in the clang driver turns -static into -static-pie for us to support this
-       assumption. */
+       assumption. (-static -no-pie does not: see raw_syscall_arg_bound below.) */
 #if PAS_COSMO
     /* NOTE (cosmo flavor): cosmo programs are statically linked non-PIE, and
        cosmo's ape.lds does not move the image above 4GB, so pizlonated globals
@@ -15410,11 +15461,14 @@ void filc_call_syscall_with_guarded_ptr(filc_thread* my_thread,
        valid pointer in userspace.
        
        If we ever find ioctls that require integers bigger than min_address, then they'd have to be
-       special case by our wrapping. */
-    if (filc_ptr_ptr(arg_ptr) < (void*)min_address) {
-        if (filc_ptr_object(arg_ptr) && filc_ptr_ptr(arg_ptr) >= filc_ptr_lower(arg_ptr))
-            pas_log("Unexpected arg_ptr = %s\n", filc_ptr_to_new_string(arg_ptr));
-        PAS_ASSERT(!filc_ptr_object(arg_ptr) || filc_ptr_ptr(arg_ptr) < filc_ptr_lower(arg_ptr));
+       special case by our wrapping.
+
+       Only a value with no capability is an integer: a value with a capability, even one out of its
+       bounds, takes the pointer path, whose check stops it. A static executable at a fixed address
+       (clang -static -no-pie, OSSV-1385) has its global variables, the runtime's data and its brk
+       heap below min_address, so there the bound is lower (raw_syscall_arg_bound). */
+    if (!filc_ptr_object(arg_ptr)
+        && (uintptr_t)filc_ptr_ptr(arg_ptr) < raw_syscall_arg_bound(min_address)) {
         filc_exit(my_thread);
         errno = 0;
         syscall_callback(filc_ptr_ptr(arg_ptr), user_arg);
@@ -15508,7 +15562,13 @@ size_t filc_mul_size(size_t a, size_t b)
 void filc_native_zset_quiet_panic(filc_thread* my_thread, bool value)
 {
     PAS_UNUSED_PARAM(my_thread);
+#if FILC_OSSV
+    /* The OSS Verify runtime (OSSV-1385): a panic is always quiet and exits with status 42
+       (filc_start_panicking). A program cannot change that. */
+    PAS_UNUSED_PARAM(value);
+#else /* FILC_OSSV -> so !FILC_OSSV */
     filc_quiet_panic = value;
+#endif /* FILC_OSSV -> so end of !FILC_OSSV */
 }
 
 bool filc_native_zget_quiet_panic(filc_thread* my_thread)
@@ -15522,9 +15582,21 @@ void filc_native_zsetproctitle(filc_thread* my_thread, filc_ptr title_ptr)
     filc_setproctitle(filc_check_and_get_tmp_str(my_thread, title_ptr));
 }
 
+/* The value of the runtime setting name in the environment, or NULL. The OSS Verify runtime reads no
+   environment variable: each setting keeps the value it was built with. */
+static char* get_setting_env(const char* name)
+{
+#if FILC_OSSV
+    PAS_UNUSED_PARAM(name);
+    return NULL;
+#else
+    return secure_getenv(name);
+#endif
+}
+
 void filc_get_bool_env(const char* name, bool* value_ptr)
 {
-    char* value = secure_getenv(name);
+    char* value = get_setting_env(name);
     if (!value)
         return;
     if (!strcmp(value, "1") ||
@@ -15545,7 +15617,7 @@ void filc_get_bool_env(const char* name, bool* value_ptr)
 
 void filc_get_unsigned_env(const char* name, unsigned* value_ptr)
 {
-    char* value = secure_getenv(name);
+    char* value = get_setting_env(name);
     if (!value)
         return;
     unsigned result;
@@ -15559,7 +15631,7 @@ void filc_get_unsigned_env(const char* name, unsigned* value_ptr)
 
 void filc_get_size_env(const char* name, size_t* value_ptr)
 {
-    char* value = secure_getenv(name);
+    char* value = get_setting_env(name);
     if (!value)
         return;
     size_t result;
@@ -15573,7 +15645,7 @@ void filc_get_size_env(const char* name, size_t* value_ptr)
 
 void filc_get_double_env(const char* name, double* value_ptr)
 {
-    char* value = secure_getenv(name);
+    char* value = get_setting_env(name);
     if (!value)
         return;
     double result;

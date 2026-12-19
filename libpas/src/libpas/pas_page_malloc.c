@@ -50,7 +50,13 @@
 #endif
 
 size_t pas_page_malloc_num_allocated_bytes;
+#if FILC_OSSV
+/* The OSS Verify runtime starts in the one-thread mode (filc_runtime.c), with the hint that
+   filc_select_one_thread_mode() sets. */
+uintptr_t pas_page_malloc_mmap_hint = PAS_PAGE_MALLOC_ONE_THREAD_MMAP_HINT;
+#else
 uintptr_t pas_page_malloc_mmap_hint;
+#endif
 size_t pas_page_malloc_cached_alignment;
 size_t pas_page_malloc_cached_alignment_shift;
 
@@ -90,7 +96,12 @@ size_t pas_real_page_size(void)
 
 PAS_NEVER_INLINE size_t pas_page_malloc_alignment_slow(void)
 {
+#if FILC_OSSV
+    /* The OSS Verify runtime reads no environment variable. */
+    char* override_str = NULL;
+#else
     char* override_str = secure_getenv("PAS_SIMULATE_PAGE_SIZE");
+#endif
     if (override_str) {
         size_t value;
         if (sscanf(override_str, "%zu", &value) != 1 ||

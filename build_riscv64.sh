@@ -31,6 +31,30 @@
 #   steps: clang compiler_rt os_include yolomusl yolounwind runtime usermusl cxx
 #   (default: all of them, in that order)
 #
+# Environment:
+#   FILC_RV64_OUT    the output directory (below)
+#   FILC_JOBS        make's -j (default: the number of CPUs)
+#   FILC_LLVM_STATIC 1 (the default) links clang and lld statically, so that
+#                    they run on any x86_64 Linux, the Alpine (musl) image of
+#                    OSS Verify included; 0 links them against the host's
+#                    shared libraries
+#   FILC_LLVM_LINKER the linker of clang and lld (default: gold); with
+#                    FILC_LLVM_STATIC=1 on Ubuntu 24.04, use bfd: gold
+#                    fails on the .note.stapsdt sections of glibc 2.39's
+#                    libc.a ("relocation refers to local symbol ... in a
+#                    discarded section")
+#   FILC_LLVM_TOOLS  the LLVM tools that the clang step builds: "clang lld"
+#                    (the default) or "clang"; no other step needs lld, and
+#                    the OSS Verify layer holds none (ossv/ci-build-layer.sh)
+#   FILC_OSSV        1 builds the OSS Verify runtime (libpas/Makefile): the
+#                    one-thread mode from the start, a quiet panic with exit
+#                    status 42, no environment variable read, -Os with one
+#                    section per function and data object; and the program's
+#                    musl with -DFILC_OSSV=1: abort() ends the process by
+#                    SIGABRT (status 134), as plain musl does. The mode holds
+#                    before any constructor runs, those of libc++ included, so
+#                    a program needs no one_thread_mode.o (ossv-1336)
+#
 # Everything is written under $FILC_RV64_OUT (default: ./out-riscv64):
 #   $OUT/llvm         the Fil-C clang build (X86 and RISCV backends)
 #   $OUT/pizfix       the riscv64 pizfix tree; $OUT/llvm/bin/clang finds it
@@ -39,7 +63,10 @@
 #
 # Compile a riscv64 Fil-C program with:
 #   $OUT/llvm/bin/clang --target=riscv64-unknown-linux-musl -march=rv64g -mabi=lp64d ...
-# (clang++ for C++) and link it static at a fixed address (ELF type EXEC) with
+# (clang++ for C++) and link it static at a fixed address (ELF type EXEC, with
+# crt1.o) with
+#   $OUT/llvm/bin/clang <the same target flags> -fuse-ld=lld -static -no-pie ...
+# (clang++ for C++; -static alone links a static PIE, with rcrt1.o). By hand,
 # L=$OUT/pizfix/lib:
 #   $OUT/llvm/bin/ld.lld -static -o prog $L/crt1.o $L/crti.o $L/crtbegin.o \
 #     -L$L $L/filc_crt.o <objects> [-lc++ -lc++abi] -lc -lpizlo -lyolort \
@@ -47,10 +74,15 @@
 # The cxx step puts the libc++ headers in $OUT/llvm/include, where clang++
 # finds them by itself.
 #
-# Host requirements: cmake, make, gcc/g++ (to build clang), clang (the host
-# clang compiles the runtime, compiler-rt and the yolo musl for riscv64),
-# riscv64-linux-gnu binutils, and the riscv64 kernel headers in
-# /usr/riscv64-linux-gnu/include (Debian: linux-libc-dev-riscv64-cross).
+# Host requirements: cmake, make, python3, ruby, gcc/g++ (to build clang),
+# clang (the host clang compiles the runtime, compiler-rt and the yolo musl
+# for riscv64), riscv64-linux-gnu binutils, the riscv64 kernel and C library
+# headers in /usr/riscv64-linux-gnu/include, and a riscv64 cross libgcc, by
+# which the host clang finds those headers for compiler-rt (Debian, Ubuntu:
+# linux-libc-dev-riscv64-cross, libc6-dev-riscv64-cross,
+# libgcc-<version>-dev-riscv64-cross). The
+# static link of clang and lld needs the static C and C++ libraries (Debian:
+# libc6-dev, libstdc++-12-dev).
 
 set -e
 set -x
@@ -78,6 +110,26 @@ CROSS_SYSINC=/usr/riscv64-linux-gnu/include
 
 FILCC="$LLVMBUILD/bin/clang"
 
+# FILC_OSSV=1 also changes the program's musl: abort() ends the process by
+# SIGABRT (src/exit/abort.c).
+case ${FILC_OSSV:-} in
+    1) USERMUSL_CPPFLAGS=-DFILC_OSSV=1 ;;
+    "") USERMUSL_CPPFLAGS= ;;
+    *) echo "FILC_OSSV must be 1 or empty" >&2; exit 2 ;;
+esac
+
+case ${FILC_LLVM_STATIC:-1} in
+    1) LLVM_STATIC=ON ;;
+    0) LLVM_STATIC=OFF ;;
+    *) echo "FILC_LLVM_STATIC must be 0 or 1" >&2; exit 2 ;;
+esac
+
+case ${FILC_LLVM_TOOLS:-clang lld} in
+    "clang lld") LLVM_TOOLS="clang lld" ;;
+    clang) LLVM_TOOLS=clang ;;
+    *) echo "FILC_LLVM_TOOLS must be \"clang lld\" or \"clang\"" >&2; exit 2 ;;
+esac
+
 step_clang()
 {
     mkdir -p "$LLVMBUILD"
@@ -86,7 +138,17 @@ step_clang()
     # 2.40 does not know (it crashes on them).
     # Fil-C's SROA.cpp prints the alloca in its verbose mode, which needs the
     # dump members that LLVM keeps only with assertions or LLVM_ENABLE_DUMP.
+    # The version that clang writes into every object (.comment and the DWARF
+    # producer) and that lld writes into every link names the commit only:
+    # "(Fil-C 0.687 <commit>)". By itself LLVM also names the URL of the git
+    # remote, a repository that a binary's readers may not be able to open; a
+    # forced revision with no forced repository leaves the URL out, in clang,
+    # lld and the other LLVM tools alike. make-toolchain-layer.sh reads the
+    # commit. CMake keeps it from this configure, so run this step again after
+    # a commit (make alone records the old one).
+    vc_revision=$(git -C "$FILC_SRC" rev-parse HEAD 2>/dev/null || true)
     cmake -S "$FILC_SRC/llvm" -B "$LLVMBUILD" -G "Unix Makefiles" \
+        -DLLVM_FORCE_VC_REVISION="$vc_revision" -DLLVM_FORCE_VC_REPOSITORY= \
         -DLLVM_ENABLE_PROJECTS="clang;lld" \
         -DCMAKE_BUILD_TYPE=Release \
         -DLLVM_ENABLE_ASSERTIONS=OFF \
@@ -99,8 +161,9 @@ step_clang()
         -DLLVM_ENABLE_LIBPFM=OFF -DLLVM_ENABLE_ZLIB=OFF -DLLVM_ENABLE_ZSTD=OFF \
         -DLLVM_ENABLE_CURL=OFF -DLLVM_ENABLE_HTTPLIB=OFF \
         -DLLVM_USE_LINKER=${FILC_LLVM_LINKER:-gold} \
-        -DLLVM_STATIC_LINK_CXX_STDLIB=ON -DCMAKE_EXE_LINKER_FLAGS=-static-libgcc
-    make -C "$LLVMBUILD" -j "$JOBS" clang lld
+        -DLLVM_STATIC_LINK_CXX_STDLIB=ON -DCMAKE_EXE_LINKER_FLAGS=-static-libgcc \
+        -DLLVM_BUILD_STATIC=$LLVM_STATIC
+    make -C "$LLVMBUILD" -j "$JOBS" $LLVM_TOOLS
     (cd "$LLVMBUILD/bin" && ln -fs clang-20 filcc)
 }
 
@@ -209,6 +272,7 @@ step_runtime()
     $MAKE -C libpas -f Makefile -j "$JOBS" FILCARCH=riscv64 \
         FILC_OUTPUT_ROOT="$PIZFIX" FILC_LIB_DIR="$PIZFIX/lib" \
         BUILDDIR="$OUT/libpas" FILC_CLANG="$FILCC" HOST_CLANG="$HOSTCC" \
+        FILC_OSSV="${FILC_OSSV:-}" \
         "$PIZFIX/lib/libpizlo.a" "$PIZFIX/lib/filc_crt.o" "$PIZFIX/lib/filc_mincrt.o"
 }
 
@@ -223,7 +287,7 @@ step_usermusl()
         "$FILC_SRC/projects/usermusl/configure" --target=riscv64 \
             --prefix="$PIZFIX" --disable-shared \
             CC="$FILCC -yolo-assembler $TFLAGS" CROSS_COMPILE=$CROSS_PREFIX \
-            LIBCC=-lyolort && \
+            CPPFLAGS="$USERMUSL_CPPFLAGS" LIBCC=-lyolort && \
         $MAKE -j "$JOBS" && \
         $MAKE install)
 }

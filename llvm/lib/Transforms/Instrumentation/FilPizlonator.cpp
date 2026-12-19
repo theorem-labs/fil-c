@@ -36,6 +36,7 @@
 #include <cctype>
 #include <climits>
 #include <cstdlib>
+#include <functional>
 
 using namespace llvm;
 
@@ -353,7 +354,9 @@ enum class MATokenKind {
   Integer,
   Comma,
   Plus,
-  EndLine
+  EndLine,
+  String,
+  SectionType
 };
 
 inline const char* MATokenKindString(MATokenKind Kind) {
@@ -374,6 +377,10 @@ inline const char* MATokenKindString(MATokenKind Kind) {
     return "Plus";
   case MATokenKind::EndLine:
     return "EndLine";
+  case MATokenKind::String:
+    return "String";
+  case MATokenKind::SectionType:
+    return "SectionType";
   }
   llvm_unreachable("Bad MATokenKind");
   return nullptr;
@@ -392,6 +399,9 @@ class MATokenizer {
   Module& M;
   std::string MA;
   size_t Idx { 0 };
+  // Where the line of the last token read starts, and where the next line starts.
+  size_t TokenLineStart { 0 };
+  size_t LineStart { 0 };
 
   void skipWhitespace() {
     while (Idx < MA.size() && MA[Idx] != '\n' && isspace(MA[Idx]))
@@ -417,18 +427,28 @@ public:
 
   bool isAtEnd() const { return Idx >= MA.size(); }
 
-  void error() {
-    errs() << "Error parsing module asm:\n" << MA << "\n";
-    errs() << "The whole module:\n" << M << "\n";
-    llvm_unreachable("Error parsing module asm");
+  // Reports a compile error that names the source file and the line of module asm, through the
+  // LLVMContext as any other compile error: no crash and no stack dump, in every build type
+  // (OSSV-1385). Returns false, so that the caller can return it.
+  [[nodiscard]] bool error(const std::string& Message) {
+    size_t End = MA.find('\n', TokenLineStart);
+    std::string Line = MA.substr(TokenLineStart,
+                                 End == std::string::npos ? std::string::npos : End - TokenLineStart);
+    M.getContext().emitError(Twine("Fil-C cannot compile the module asm of ") +
+                             M.getSourceFileName() + ": " + Message +
+                             (TokenLineStart >= MA.size() ? " (at the end of the module asm)"
+                                                          : " (in the line: " + Line + ")"));
+    return false;
   }
 
   MAToken getNext() {
     skipWhitespace();
+    TokenLineStart = LineStart;
     if (isAtEnd())
       return MAToken();
     if (MA[Idx] == '\n') {
       Idx++;
+      LineStart = Idx;
       return MAToken(MATokenKind::EndLine, "\n");
     }
     if (MA[Idx] == ',') {
@@ -454,16 +474,54 @@ public:
       skipInteger();
       return MAToken(MATokenKind::Integer, MA.substr(Start, Idx - Start));
     }
-    return MAToken(MATokenKind::Error, MA.substr(Idx, MA.size() - Idx));
+    if (MA[Idx] == '"') {
+      // A string, as the assembler reads it: a backslash escapes the next character, and the string
+      // ends at the line's end at the latest. Str is what is between the quotes, escapes not decoded.
+      size_t Start = Idx + 1;
+      size_t I = Start;
+      while (I < MA.size() && MA[I] != '"' && MA[I] != '\n') {
+        if (MA[I] == '\\' && I + 1 < MA.size() && MA[I + 1] != '\n')
+          I++;
+        I++;
+      }
+      if (I < MA.size() && MA[I] == '"') {
+        Idx = I + 1;
+        return MAToken(MATokenKind::String, MA.substr(Start, I - Start));
+      }
+    }
+    if ((MA[Idx] == '%' || MA[Idx] == '@') && Idx + 1 < MA.size() && isalpha(MA[Idx + 1])) {
+      size_t Start = Idx++;
+      skipID();
+      return MAToken(MATokenKind::SectionType, MA.substr(Start, Idx - Start));
+    }
+    size_t End = MA.find('\n', Idx);
+    return MAToken(MATokenKind::Error,
+                   MA.substr(Idx, End == std::string::npos ? std::string::npos : End - Idx));
   }
 
-  MAToken getNextSpecific(MATokenKind Kind) {
+  static std::string describe(const MAToken& Tok) {
+    if (Tok.Kind == MATokenKind::None)
+      return "the end";
+    if (Tok.Kind == MATokenKind::EndLine)
+      return "the end of the line";
+    if (Tok.Kind == MATokenKind::String)
+      return "\"" + Tok.Str + "\"";
+    return Tok.Str;
+  }
+
+  // Reads the next token, which must be of the kind given, into Str if not null. Else reports the
+  // error and returns false.
+  [[nodiscard]] bool expect(MATokenKind Kind, std::string* Str = nullptr) {
     MAToken Tok = getNext();
     if (Tok.Kind != Kind) {
-      errs() << "Expected " << MATokenKindString(Kind) << " but got: " << Tok.Str << "\n";
-      error();
+      if (Tok.Kind == MATokenKind::Error)
+        return error("cannot parse: " + Tok.Str);
+      return error(std::string("expected ") + MATokenKindString(Kind) + " but got: " +
+                   describe(Tok));
     }
-    return Tok;
+    if (Str)
+      *Str = Tok.Str;
+    return true;
   }
 };
 
@@ -680,6 +738,33 @@ int64_t PositiveModulo(int64_t Offset, int64_t Alignment) {
   return Result;
 }
 
+// The order of the canonical pointers of access checks. AccessCheck::operator< sorts checks by
+// canonical pointer first, and that order decides the order of the emitted check code and of its
+// origin constants. Comparing the Value* addresses made the order, and so the compiler's output,
+// change from run to run with the heap layout (address randomization). Instead, each value gets a
+// number: the pizlonator numbers the arguments, constant operands and instructions of the function
+// it is about to schedule checks for, in program order (numberValuesForCheckOrder), and a value
+// that was not numbered gets the next number when it is first compared. The numbering belongs to
+// FilPizlonatorPass::run; this points to it while the pass runs.
+struct CheckOrderNumbering {
+  DenseMap<const Value*, uint64_t> Numbers;
+
+  void clear() {
+    Numbers.clear();
+  }
+
+  uint64_t number(const Value* V) {
+    return Numbers.try_emplace(V, Numbers.size()).first->second;
+  }
+};
+
+thread_local CheckOrderNumbering* CurrentCheckOrderNumbering = nullptr;
+
+uint64_t checkOrderNumber(const Value* V) {
+  assert(CurrentCheckOrderNumbering);
+  return CurrentCheckOrderNumbering->number(V);
+}
+
 struct AccessCheck {
   Value* CanonicalPtr { nullptr };
   int64_t Offset { 0 };
@@ -735,8 +820,13 @@ struct AccessCheck {
   //   offsets are sorted in ascending order, so that a check that says P + 1 > Lower comes before
   //   (and so subsumes) a check that says P + 2 > Lower.
   bool operator<(const AccessCheck& Other) const {
-    if (CanonicalPtr != Other.CanonicalPtr)
-      return CanonicalPtr < Other.CanonicalPtr;
+    if (CanonicalPtr != Other.CanonicalPtr) {
+      // A pointer gets its number when it is first compared, so the two calls must run in a fixed
+      // order: this one first. (The order of the two operands of < is unspecified.)
+      uint64_t Number = checkOrderNumber(CanonicalPtr);
+      uint64_t OtherNumber = checkOrderNumber(Other.CanonicalPtr);
+      return Number < OtherNumber;
+    }
 
     // This is important: we require that the CheckKinds fit into the list in ascending order,
     // according to the order they are declared in CheckKind, ignoring whether they are known/merged
@@ -1617,6 +1707,7 @@ class Pizlonator {
   std::unordered_map<std::pair<const CombinedDI*, const CombinedDI*>,
                      const CombinedDI*> CombinedDIMaker;
   std::unordered_map<DILocation*, const CombinedDI*> BasicDIs;
+  DenseMap<DILocation*, size_t> DILocationNumbers; // See orderedLocations.
   
   std::unordered_map<std::string, GlobalVariable*> Strings;
   std::unordered_map<FunctionOriginKey, GlobalVariable*> FunctionOrigins;
@@ -3374,7 +3465,7 @@ class Pizlonator {
     StructType* ST = StructType::get(C, { Int32Ty, Int8Ty, Int8Ty, Int8Ty, RawPtrTy, AT });
     std::vector<Constant*> SemanticDICs;
     if (SemanticDI) {
-      for (DILocation* DI : SemanticDI->Locations)
+      for (DILocation* DI : orderedLocations(SemanticDI))
         SemanticDICs.push_back(getOrigin(DI));
     }
     SemanticDICs.push_back(RawNull);
@@ -3423,7 +3514,7 @@ class Pizlonator {
     StructType* ST = StructType::get(C, { RawPtrTy, RawPtrTy, AT });
     std::vector<Constant*> SemanticDICs;
     if (SemanticDI) {
-      for (DILocation* DI : SemanticDI->Locations)
+      for (DILocation* DI : orderedLocations(SemanticDI))
         SemanticDICs.push_back(getOrigin(DI));
     }
     SemanticDICs.push_back(RawNull);
@@ -5041,6 +5132,22 @@ class Pizlonator {
       return Iter->second;
     const CombinedDI* Result = hashConsDI(CombinedDI(Loc));
     BasicDIs[Loc] = Result;
+    DILocationNumbers.try_emplace(Loc, DILocationNumbers.size());
+    return Result;
+  }
+
+  // The locations of a CombinedDI in the order in which basicDI first saw them, which is program
+  // order. Every location of a CombinedDI comes from basicDI. Locations is an unordered set of
+  // pointers, so its own order changes with the heap layout.
+  std::vector<DILocation*> orderedLocations(const CombinedDI* DI) {
+    std::vector<DILocation*> Result(DI->Locations.begin(), DI->Locations.end());
+    for (DILocation* Loc : Result) {
+      (void)Loc;
+      assert(DILocationNumbers.count(Loc));
+    }
+    std::sort(Result.begin(), Result.end(), [&] (DILocation* A, DILocation* B) {
+      return DILocationNumbers.find(A)->second < DILocationNumbers.find(B)->second;
+    });
     return Result;
   }
 
@@ -5672,6 +5779,37 @@ class Pizlonator {
     ChecksForInst = std::move(NewChecksForInst);
   }
   
+  // Numbers the values that can be canonical pointers of the checks of F in program order: the
+  // arguments, then for each instruction its constant operands (with the operands of constant
+  // expressions, depth first) and the instruction. See CheckOrderNumbering.
+  void numberValuesForCheckOrder(Function* F, const std::vector<BasicBlock*>& Blocks) {
+    CheckOrderNumbering& Numbering = *CurrentCheckOrderNumbering;
+    Numbering.clear();
+    std::function<void(Value*)> NumberOperand = [&] (Value* V) {
+      if (isa<Argument>(V)) {
+        Numbering.number(V);
+        return;
+      }
+      Constant* C = dyn_cast<Constant>(V);
+      if (!C || Numbering.Numbers.count(C))
+        return;
+      if (ConstantExpr* CE = dyn_cast<ConstantExpr>(C)) {
+        for (Value* Operand : CE->operand_values())
+          NumberOperand(Operand);
+      }
+      Numbering.number(C);
+    };
+    for (Argument& A : F->args())
+      Numbering.number(&A);
+    for (BasicBlock* BB : Blocks) {
+      for (Instruction& I : *BB) {
+        for (Value* Operand : I.operand_values())
+          NumberOperand(Operand);
+        Numbering.number(&I);
+      }
+    }
+  }
+
   void scheduleChecks(
     const std::vector<BasicBlock*>& Blocks,
     const std::unordered_set<const BasicBlock*>& BackEdgePreds) {
@@ -15045,9 +15183,11 @@ class Pizlonator {
       return RawNull;
     };
       
-    for (auto& Pair : InferredCapabilities) {
-      Instruction* I = Pair.first;
-      InferredCapability ICap = Pair.second;
+    for (Instruction* I : AllInsts) {
+      auto ICapIter = InferredCapabilities.find(I);
+      if (ICapIter == InferredCapabilities.end())
+        continue;
+      InferredCapability ICap = ICapIter->second;
       if (!ICap.Capability)
         continue;
 
@@ -15216,27 +15356,130 @@ class Pizlonator {
 
     std::ostringstream NewModuleAsm;
 
+    if (!compileModuleAsmDirectives(MAT, NewModuleAsm)) {
+      // The error is reported, so the compile fails. Drop the module asm, so that the rest of the pass
+      // sees no module asm that it cannot handle.
+      M.setModuleInlineAsm("");
+      return;
+    }
+
+    M.setModuleInlineAsm(NewModuleAsm.str());
+  }
+
+  // Reads, after a .pushsection, the rest of a block that only puts bytes in .debug_gdb_scripts: the
+  // gdb scripts (Python) that a program embeds, as Boost does for its pretty printers
+  // (boost/json/detail/gdb_printers.hpp):
+  //
+  //   .pushsection ".debug_gdb_scripts", "MS",%progbits,1
+  //   .ascii "\4gdb.inlined-script.BOOST_JSON_DETAIL_GDB_PRINTERS_HPP\n"
+  //   .ascii "import gdb\n"
+  //   .byte 0
+  //   .popsection
+  //
+  // Fil-C drops the block: it emits nothing for it, so the object is the one without the block, with
+  // no symbol, label, code or section from it. The section is not allocated, so the program never
+  // reads it; and the scripts cannot work on a Fil-C program, whose symbols and objects have another
+  // shape. Anything else is an error: another section, a flag other than M and S (as a, allocated),
+  // another section type, or in the block anything but .byte, .ascii, .asciz and .string with their
+  // values (OSSV-1385).
+  bool dropDebugGdbScripts(MATokenizer& MAT) {
+    MAToken Tok = MAT.getNext();
+    if (!((Tok.Kind == MATokenKind::Directive || Tok.Kind == MATokenKind::String) &&
+          Tok.Str == ".debug_gdb_scripts"))
+      return MAT.error("Fil-C accepts .pushsection only of .debug_gdb_scripts, not " +
+                       MATokenizer::describe(Tok));
+    Tok = MAT.getNext();
+    if (Tok.Kind == MATokenKind::Comma) {
+      std::string Flags;
+      if (!MAT.expect(MATokenKind::String, &Flags))
+        return false;
+      if (Flags.find_first_not_of("MS") != std::string::npos)
+        return MAT.error("section flags \"" + Flags + "\" of .debug_gdb_scripts: Fil-C drops "
+                         "the section, so it accepts only the flags M and S (not a: allocated)");
+      Tok = MAT.getNext();
+      if (Tok.Kind == MATokenKind::Comma) {
+        std::string Type;
+        if (!MAT.expect(MATokenKind::SectionType, &Type))
+          return false;
+        if (Type != "%progbits" && Type != "@progbits")
+          return MAT.error("section type " + Type + " of .debug_gdb_scripts: Fil-C accepts only "
+                           "progbits");
+        Tok = MAT.getNext();
+        if (Tok.Kind == MATokenKind::Comma) {
+          if (!MAT.expect(MATokenKind::Integer))
+            return false;
+          Tok = MAT.getNext();
+        }
+      }
+    }
+    if (Tok.Kind == MATokenKind::Error)
+      return MAT.error("cannot parse: " + Tok.Str);
+    if (Tok.Kind != MATokenKind::EndLine)
+      return MAT.error("unexpected token in the .pushsection of .debug_gdb_scripts: " +
+                       MATokenizer::describe(Tok));
+    for (;;) {
+      Tok = MAT.getNext();
+      if (Tok.Kind == MATokenKind::None)
+        return MAT.error(".pushsection of .debug_gdb_scripts with no .popsection");
+      if (Tok.Kind == MATokenKind::EndLine)
+        continue;
+      if (Tok.Kind == MATokenKind::Error)
+        return MAT.error("cannot parse: " + Tok.Str);
+      if (Tok.Kind != MATokenKind::Directive)
+        return MAT.error("unexpected token in .debug_gdb_scripts: " + MATokenizer::describe(Tok));
+      if (Tok.Str == ".popsection")
+        return MAT.expect(MATokenKind::EndLine);
+      bool IsByte = Tok.Str == ".byte";
+      if (!IsByte && Tok.Str != ".ascii" && Tok.Str != ".asciz" && Tok.Str != ".string")
+        return MAT.error("directive " + Tok.Str + " in .debug_gdb_scripts: Fil-C accepts there "
+                         "only .byte, .ascii, .asciz and .string");
+      for (;;) {
+        std::string Value;
+        if (!MAT.expect(IsByte ? MATokenKind::Integer : MATokenKind::String, &Value))
+          return false;
+        if (IsByte) {
+          unsigned Byte = 0;
+          for (char C : Value) {
+            Byte = Byte * 10 + (C - '0');
+            if (Byte > 255)
+              return MAT.error(".byte " + Value + ": not a byte");
+          }
+        }
+        Tok = MAT.getNext();
+        if (Tok.Kind == MATokenKind::EndLine)
+          break;
+        if (Tok.Kind == MATokenKind::Error)
+          return MAT.error("cannot parse: " + Tok.Str);
+        if (Tok.Kind != MATokenKind::Comma)
+          return MAT.error("expected Comma or the end of the line but got: " +
+                           MATokenizer::describe(Tok));
+      }
+    }
+  }
+
+  // Returns false, after it reports the error, if the module asm has something that Fil-C cannot
+  // compile.
+  bool compileModuleAsmDirectives(MATokenizer& MAT, std::ostringstream& NewModuleAsm) {
     for (;;) {
       MAToken Tok = MAT.getNext();
       if (Tok.Kind == MATokenKind::None)
-        break;
-      if (Tok.Kind == MATokenKind::Error) {
-        errs() << "Cannot parse module asm: " << Tok.Str << "\n";
-        MAT.error();
-      }
+        return true;
+      if (Tok.Kind == MATokenKind::Error)
+        return MAT.error("cannot parse: " + Tok.Str);
       if (Tok.Kind == MATokenKind::EndLine)
         continue;
       if (Tok.Kind == MATokenKind::Directive) {
         if (Tok.Str == ".filc_weak" ||
             Tok.Str == ".filc_globl") {
-          std::string Name = MAT.getNextSpecific(MATokenKind::Identifier).Str;
-          MAT.getNextSpecific(MATokenKind::EndLine);
+          std::string Name;
+          if (!MAT.expect(MATokenKind::Identifier, &Name))
+            return false;
+          if (!MAT.expect(MATokenKind::EndLine))
+            return false;
           GlobalValue* GV = getGlobal(Name);
           if (Tok.Str == ".filc_weak") {
-            if (!GV) {
-              errs() << "Cannot do .filc_weak to " << Name << " because it doesn't exist.\n";
-              MAT.error();
-            }
+            if (!GV)
+              return MAT.error("cannot do .filc_weak to " + Name + " because it doesn't exist");
             GV->setLinkage(GlobalValue::WeakAnyLinkage);
           } else {
             assert(Tok.Str == ".filc_globl");
@@ -15248,20 +15491,26 @@ class Pizlonator {
         }
         if (Tok.Str == ".filc_weak_alias" ||
             Tok.Str == ".filc_alias") {
-          std::string OldName = MAT.getNextSpecific(MATokenKind::Identifier).Str;
+          std::string OldName;
+          if (!MAT.expect(MATokenKind::Identifier, &OldName))
+            return false;
           MAToken PlusTok = MAT.getNext();
           int64_t Offset = 0;
           if (PlusTok.Kind == MATokenKind::Plus) {
-            std::string OffsetAsStr = MAT.getNextSpecific(MATokenKind::Integer).Str;
+            std::string OffsetAsStr;
+            if (!MAT.expect(MATokenKind::Integer, &OffsetAsStr))
+              return false;
             int Result = sscanf(OffsetAsStr.c_str(), "%ld", &Offset);
             assert(Result == 1);
-            MAT.getNextSpecific(MATokenKind::Comma);
-          } else if (PlusTok.Kind != MATokenKind::Comma) {
-            errs() << "Expected plus or comma but got: " << PlusTok.Str << "\n";
-            MAT.error();
-          }
-          std::string NewName = MAT.getNextSpecific(MATokenKind::Identifier).Str;
-          MAT.getNextSpecific(MATokenKind::EndLine);
+            if (!MAT.expect(MATokenKind::Comma))
+              return false;
+          } else if (PlusTok.Kind != MATokenKind::Comma)
+            return MAT.error("expected plus or comma but got: " + PlusTok.Str);
+          std::string NewName;
+          if (!MAT.expect(MATokenKind::Identifier, &NewName))
+            return false;
+          if (!MAT.expect(MATokenKind::EndLine))
+            return false;
           GlobalValue* GV = getGlobal(OldName);
           Type* T;
           GlobalValue* ExistingGV = getGlobal(NewName);
@@ -15279,8 +15528,7 @@ class Pizlonator {
                     TargetGV->getName() == OldName)
                   continue;
               }
-              errs() << "New alias name " << NewName << " is already taken by a definition.\n";
-              MAT.error();
+              return MAT.error("new alias name " + NewName + " is already taken by a definition");
             }
             assert(!Dummy->getNumUses());
             if (!GV) {
@@ -15316,19 +15564,28 @@ class Pizlonator {
           continue;
         }
         if (Tok.Str == ".filc_unsafe_export") {
-          std::string Name = MAT.getNextSpecific(MATokenKind::Identifier).Str;
-          MAT.getNextSpecific(MATokenKind::EndLine);
+          std::string Name;
+          if (!MAT.expect(MATokenKind::Identifier, &Name))
+            return false;
+          if (!MAT.expect(MATokenKind::EndLine))
+            return false;
           GlobalValue* GV = getGlobal(Name);
-          assert(isa<GlobalVariable>(GV));
-          assert(!GV->isThreadLocal());
+          if (!GV || !isa<GlobalVariable>(GV) || GV->isThreadLocal())
+            return MAT.error(".filc_unsafe_export of " + Name + ", which is not a global variable");
           UnsafeExportGVs.insert(cast<GlobalVariable>(GV));
           continue;
         }
         if (Tok.Str == ".filc_rename") {
-          std::string OldName = MAT.getNextSpecific(MATokenKind::Identifier).Str;
-          MAT.getNextSpecific(MATokenKind::Comma);
-          std::string NewName = MAT.getNextSpecific(MATokenKind::Identifier).Str;
-          MAT.getNextSpecific(MATokenKind::EndLine);
+          std::string OldName;
+          if (!MAT.expect(MATokenKind::Identifier, &OldName))
+            return false;
+          if (!MAT.expect(MATokenKind::Comma))
+            return false;
+          std::string NewName;
+          if (!MAT.expect(MATokenKind::Identifier, &NewName))
+            return false;
+          if (!MAT.expect(MATokenKind::EndLine))
+            return false;
           GlobalValue* GV = getGlobal(OldName);
           if (!GV) {
             // If the source symbol doesn't exist, then it's likely because it's been killed by some
@@ -15337,31 +15594,36 @@ class Pizlonator {
           }
           GV->setName(NewName);
           if (GV->getName() != NewName) {
-            errs() << "Cannot rename " << OldName << " to " << NewName;
-            if (getGlobal(NewName))
-              errs() << " (because " << NewName << " is taken)";
-            errs() << "\n";
-            MAT.error();
+            return MAT.error("cannot rename " + OldName + " to " + NewName +
+                             (getGlobal(NewName) ? " (because " + NewName + " is taken)"
+                                                 : std::string()));
           }
           continue;
         }
+        if (Tok.Str == ".pushsection") {
+          if (!dropDebugGdbScripts(MAT))
+            return false;
+          continue;
+        }
         if (Tok.Str == ".symver" || Tok.Str == ".filc_symver") {
-          std::string LocalName = MAT.getNextSpecific(MATokenKind::Identifier).Str;
-          MAT.getNextSpecific(MATokenKind::Comma);
-          std::string VersionedName = MAT.getNextSpecific(MATokenKind::Identifier).Str;
-          MAT.getNextSpecific(MATokenKind::EndLine);
+          std::string LocalName;
+          if (!MAT.expect(MATokenKind::Identifier, &LocalName))
+            return false;
+          if (!MAT.expect(MATokenKind::Comma))
+            return false;
+          std::string VersionedName;
+          if (!MAT.expect(MATokenKind::Identifier, &VersionedName))
+            return false;
+          if (!MAT.expect(MATokenKind::EndLine))
+            return false;
           NewModuleAsm << ".symver pizlonated_" << LocalName << ", pizlonated_" << VersionedName
                        << "\n";
           continue;
         }
-        errs() << "Invalid directive: " << Tok.Str << "\n";
-        MAT.error();
+        return MAT.error("unknown directive " + Tok.Str);
       }
-      errs() << "Unexpected token: " << Tok.Str << "\n";
-      MAT.error();
+      return MAT.error("unexpected token: " + Tok.Str);
     }
-
-    M.setModuleInlineAsm(NewModuleAsm.str());
   }
 
   LifetimeMarker analyzeLifetimeMarker(Value* V) {
@@ -15810,6 +16072,7 @@ class Pizlonator {
     }
 
     std::unordered_set<AllocaInst*> Allocas;
+    std::vector<AllocaInst*> AllocaOrder; // Allocas in program order, for a stable output.
 
     for (Instruction& I : F.getEntryBlock()) {
       if (AllocaInst* AI = dyn_cast<AllocaInst>(&I)) {
@@ -15826,8 +16089,10 @@ class Pizlonator {
             break;
           }
         }
-        if (!FoundPhi)
+        if (!FoundPhi) {
           Allocas.insert(AI);
+          AllocaOrder.push_back(AI);
+        }
       }
     }
 
@@ -15873,7 +16138,7 @@ class Pizlonator {
 
     std::unordered_map<AllocaInst*, AllocaInst*> ToLazyAlloca;
     std::vector<AllocaInst*> LazyAllocas;
-    for (AllocaInst* AI : Allocas) {
+    for (AllocaInst* AI : AllocaOrder) {
       AllocaInst* LazyAI = new AllocaInst(RawPtrTy, 0, nullptr, "filc_lazy_alloca", AI);
       LazyAI->setDebugLoc(AI->getDebugLoc());
       (new StoreInst(RawNull, LazyAI, AI))->setDebugLoc(AI->getDebugLoc());
@@ -15953,8 +16218,13 @@ class Pizlonator {
       *U = LI;
     }
 
-    for (AllocaInst* AI : Allocas) {
+    for (AllocaInst* AI : AllocaOrder) {
       assert(!AI->hasNUsesOrMore(1));
+      // Forget AI before deleting it. A later alloca can get its address (a filc_lazy_clone_ of a
+      // later function, say), and must not inherit its kind or its AlwaysLive: that made the frame
+      // layout depend on which freed address the allocator handed out.
+      AllocaKinds.erase(AI);
+      AlwaysLive.erase(AI);
       AI->eraseFromParent();
     }
 
@@ -17137,6 +17407,7 @@ public:
             }
           }
         }
+        numberValuesForCheckOrder(F, Blocks);
         scheduleChecks(Blocks, BackEdgePreds);
         // Snapshot the instructions before we do crazy stuff.
         std::vector<Instruction*> Instructions;
@@ -17539,7 +17810,11 @@ public:
 } // anonymous namespace
 
 PreservedAnalyses FilPizlonatorPass::run(Module &M, ModuleAnalysisManager&) {
+  CheckOrderNumbering Numbering;
+  CheckOrderNumbering* SavedNumbering = CurrentCheckOrderNumbering;
+  CurrentCheckOrderNumbering = &Numbering;
   Pizlonator P(M);
   P.run();
+  CurrentCheckOrderNumbering = SavedNumbering;
   return PreservedAnalyses::none();
 }

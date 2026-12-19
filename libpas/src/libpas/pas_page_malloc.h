@@ -40,6 +40,8 @@ PAS_API extern size_t pas_page_malloc_num_allocated_bytes;
    MAP_FIXED); each allocation moves it up by the size it maps. 0 (the default) gives mmap no hint.
    Fil-C's one-thread mode sets it (OSSV-1337). */
 PAS_API extern uintptr_t pas_page_malloc_mmap_hint;
+/* The first hint of Fil-C's one-thread mode (FILC_ONE_THREAD_MMAP_HINT in filc_runtime.h says why). */
+#define PAS_PAGE_MALLOC_ONE_THREAD_MMAP_HINT ((uintptr_t)0x2000000000)
 PAS_API extern size_t pas_page_malloc_cached_alignment;
 PAS_API extern size_t pas_page_malloc_cached_alignment_shift;
 #if PAS_OS(DARWIN)
