@@ -24,10 +24,11 @@
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 # Cross build of the Fil-C toolchain for riscv64-unknown-linux-musl (RV64G,
-# lp64d), on an x86_64 Linux host. C only: no libc++/libc++abi.
+# lp64d), on an x86_64 Linux host, for C and C++ (static libc++ and
+# libc++abi; no libunwind).
 #
 # Usage: ./build_riscv64.sh [step...]
-#   steps: clang compiler_rt os_include yolomusl yolounwind runtime usermusl
+#   steps: clang compiler_rt os_include yolomusl yolounwind runtime usermusl cxx
 #   (default: all of them, in that order)
 #
 # Everything is written under $FILC_RV64_OUT (default: ./out-riscv64):
@@ -38,10 +39,13 @@
 #
 # Compile a riscv64 Fil-C program with:
 #   $OUT/llvm/bin/clang --target=riscv64-unknown-linux-musl -march=rv64g -mabi=lp64d ...
-# and link it static at a fixed address (ELF type EXEC) with L=$OUT/pizfix/lib:
+# (clang++ for C++) and link it static at a fixed address (ELF type EXEC) with
+# L=$OUT/pizfix/lib:
 #   $OUT/llvm/bin/ld.lld -static -o prog $L/crt1.o $L/crti.o $L/crtbegin.o \
-#     -L$L $L/filc_crt.o <objects> -lc -lpizlo -lyolort -lyoloc -lyolom \
-#     -lyolort -lyolounwind $L/crtend.o $L/crtn.o
+#     -L$L $L/filc_crt.o <objects> [-lc++ -lc++abi] -lc -lpizlo -lyolort \
+#     -lyoloc -lyolom -lyolort -lyolounwind $L/crtend.o $L/crtn.o
+# The cxx step puts the libc++ headers in $OUT/llvm/include, where clang++
+# finds them by itself.
 #
 # Host requirements: cmake, make, gcc/g++ (to build clang), clang (the host
 # clang compiles the runtime, compiler-rt and the yolo musl for riscv64),
@@ -224,7 +228,85 @@ step_usermusl()
         $MAKE install)
 }
 
-for s in ${*:-clang compiler_rt os_include yolomusl yolounwind runtime usermusl}
+# libc++ and libc++abi, built with the Fil-C clang (they are pizlonated, as in
+# build_cxx.sh). Static only. Mirrors build_cxx.sh and install-cxx-linux.sh,
+# with these choices:
+# - no libunwind (LIBCXXABI_USE_LLVM_UNWINDER=OFF): Fil-C unwinds by walking
+#   its own frames (filc_runtime.c, filc/src/unwind.c);
+# - threads ON in both libraries, so that std::mutex, <thread> and
+#   __cxa_thread_atexit exist; a program in the one-thread mode stops when it
+#   creates a thread;
+# - the serial backend for the parallel algorithms, so that they never start
+#   a thread;
+# - libc++abi's objects also go into libc++.a (LIBCXX_ENABLE_STATIC_ABI_LIBRARY);
+# - no hardening mode (Fil-C itself stops memory errors) and no LLVM
+#   assertions; -Os with one section per function and per object;
+# - the terminate handler prints the mangled name of an uncaught exception's
+#   type (LIBCXXABI_NON_DEMANGLING_TERMINATE), so that no program links the
+#   demangler only for that message: it is about 620 KB of riscv64 code.
+# CMake's test compiles make static libraries: no riscv64 C++ program can be
+# linked before this step. The headers go where the clang driver looks for
+# them ($LLVMBUILD/include/c++/v1 and $LLVMBUILD/include/$TRIPLE/c++/v1), the
+# archives to $PIZFIX/lib. The build folder is removed at the end.
+step_cxx()
+{
+    B=$OUT/cxx
+    test -x "$LLVMBUILD/bin/clang++"
+    rm -rf "${B:?}"
+    mkdir -p "$B" "$PIZFIX/lib"
+    CXXRTFLAGS="-march=rv64g -mabi=lp64d -ffunction-sections -fdata-sections"
+    cmake -S "$FILC_SRC/runtimes" -B "$B" -G "Unix Makefiles" \
+        -DCMAKE_BUILD_TYPE=MinSizeRel \
+        -DCMAKE_C_COMPILER="$FILCC" \
+        -DCMAKE_CXX_COMPILER="$LLVMBUILD/bin/clang++" \
+        -DCMAKE_ASM_COMPILER="$FILCC" \
+        -DCMAKE_C_COMPILER_TARGET=$TRIPLE \
+        -DCMAKE_CXX_COMPILER_TARGET=$TRIPLE \
+        -DCMAKE_ASM_COMPILER_TARGET=$TRIPLE \
+        -DCMAKE_C_FLAGS="$CXXRTFLAGS" \
+        -DCMAKE_CXX_FLAGS="$CXXRTFLAGS" \
+        -DCMAKE_ASM_FLAGS="$CXXRTFLAGS" \
+        -DCMAKE_C_COMPILER_WORKS=ON \
+        -DCMAKE_CXX_COMPILER_WORKS=ON \
+        -DCMAKE_ASM_COMPILER_WORKS=ON \
+        -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY \
+        -DCMAKE_AR="$(command -v ${CROSS_PREFIX}ar)" \
+        -DCMAKE_RANLIB="$(command -v ${CROSS_PREFIX}ranlib)" \
+        -DLLVM_ENABLE_RUNTIMES="libcxx;libcxxabi" \
+        -DLLVM_DEFAULT_TARGET_TRIPLE=$TRIPLE \
+        -DLLVM_ENABLE_PER_TARGET_RUNTIME_DIR=ON \
+        -DLLVM_ENABLE_ASSERTIONS=OFF \
+        -DLLVM_INCLUDE_TESTS=OFF -DLLVM_INCLUDE_DOCS=OFF \
+        -DLIBCXX_HAS_MUSL_LIBC=ON \
+        -DLIBCXX_HAS_PTHREAD_API=ON -DLIBCXXABI_HAS_PTHREAD_API=ON \
+        -DLIBCXX_ENABLE_THREADS=ON -DLIBCXXABI_ENABLE_THREADS=ON \
+        -DLIBCXX_ENABLE_EXCEPTIONS=ON -DLIBCXXABI_ENABLE_EXCEPTIONS=ON \
+        -DLIBCXXABI_USE_LLVM_UNWINDER=OFF \
+        -DLIBCXX_CXX_ABI=libcxxabi \
+        -DLIBCXX_ENABLE_SHARED=OFF -DLIBCXXABI_ENABLE_SHARED=OFF \
+        -DLIBCXX_ENABLE_STATIC=ON -DLIBCXXABI_ENABLE_STATIC=ON \
+        -DLIBCXX_ENABLE_STATIC_ABI_LIBRARY=ON \
+        -DLIBCXX_PSTL_BACKEND=serial \
+        -DLIBCXX_HARDENING_MODE=none \
+        -DLIBCXXABI_NON_DEMANGLING_TERMINATE=ON \
+        -DLIBCXX_INSTALL_MODULES=OFF \
+        -DLIBCXX_INCLUDE_TESTS=OFF -DLIBCXXABI_INCLUDE_TESTS=OFF \
+        -DLIBCXX_INCLUDE_BENCHMARKS=OFF -DLIBCXX_INCLUDE_DOCS=OFF
+    # Installed headers from an earlier run would shadow the ones being built
+    # (libc++ uses #include_next), as build_cxx.sh says.
+    rm -rf "$LLVMBUILD/include/c++" "$LLVMBUILD/include/$TRIPLE/c++"
+    $MAKE -C "$B" -j "$JOBS"
+    mkdir -p "$LLVMBUILD/include/$TRIPLE"
+    cp -R "$B/include/c++" "$LLVMBUILD/include/c++"
+    cp -R "$B/include/$TRIPLE/c++" "$LLVMBUILD/include/$TRIPLE/c++"
+    for f in libc++.a libc++abi.a libc++experimental.a
+    do
+        cp -f "$B/lib/$TRIPLE/$f" "$PIZFIX/lib/$f"
+    done
+    rm -rf "${B:?}"
+}
+
+for s in ${*:-clang compiler_rt os_include yolomusl yolounwind runtime usermusl cxx}
 do
     step_$s
 done
