@@ -50,6 +50,7 @@
 #endif
 
 size_t pas_page_malloc_num_allocated_bytes;
+uintptr_t pas_page_malloc_mmap_hint;
 size_t pas_page_malloc_cached_alignment;
 size_t pas_page_malloc_cached_alignment_shift;
 
@@ -121,6 +122,14 @@ PAS_NEVER_INLINE size_t pas_page_malloc_alignment_shift_slow(void)
     return result;
 }
 
+void* pas_page_malloc_take_mmap_hint(size_t size)
+{
+    uintptr_t result = pas_page_malloc_mmap_hint;
+    if (result)
+        pas_page_malloc_mmap_hint = result + pas_round_up_to_power_of_2(size, pas_real_page_size());
+    return (void*)result;
+}
+
 static void deallocate_impl(void* ptr, size_t size)
 {
 #ifdef _WIN32
@@ -166,7 +175,7 @@ static void* allocate_with_possibly_simulated_page_size(size_t size, pas_commit_
         return NULL;
     }
 #else /* _WIN32 -> so !_WIN32 */
-    mmap_result = mmap(NULL, mapped_size, PROT_READ | PROT_WRITE,
+    mmap_result = mmap(pas_page_malloc_take_mmap_hint(mapped_size), mapped_size, PROT_READ | PROT_WRITE,
                        MAP_PRIVATE | MAP_ANON | PAS_NORESERVE, -1, 0);
     if (mmap_result == MAP_FAILED) {
         errno = 0; /* Clear the error so that we don't leak errno in those

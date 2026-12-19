@@ -36,13 +36,16 @@
 
 #include "filc_native.h"
 #include "filc_runtime.h"
+#include "pas_page_malloc.h"
 #include <elf.h>
 #include <pthread.h>
 #include <stdalign.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/auxv.h>
+#include <sys/mman.h>
 #include <sys/resource.h>
+#include <unistd.h>
 
 extern char** environ;
 
@@ -201,10 +204,119 @@ static void* thread_main(void* arg)
     return NULL;
 }
 
+#if defined(__x86_64__)
+/* One-thread mode (OSSV-1336): move this thread onto the stack whose top is stack_top, and call
+   function(arg) there. The function never returns. */
+PAS_NO_RETURN static void call_on_stack(void* stack_top, void (*function)(void*), void* arg)
+{
+    PAS_ASSERT(!((uintptr_t)stack_top & 15));
+    __asm__ volatile(
+        "movq %0, %%rsp\n\t"
+        "xorl %%ebp, %%ebp\n\t"
+        "callq *%1\n\t"
+        "ud2"
+        :
+        : "r"(stack_top), "r"(function), "D"(arg)
+        : "memory");
+    __builtin_unreachable();
+}
+#define FILC_HAVE_CALL_ON_STACK 1
+#elif defined(__riscv) && __riscv_xlen == 64
+/* One-thread mode on riscv64 (OSSV-1337): set sp to the new stack top, clear s0 (the frame
+   pointer), put the argument in a0 and call the function with jalr. The function never returns.
+   The operands sit in fixed registers (t0, t1, a0), so that clearing s0 or moving sp cannot
+   overwrite one of them before the call. */
+PAS_NO_RETURN static void call_on_stack(void* stack_top, void (*function)(void*), void* arg)
+{
+    PAS_ASSERT(!((uintptr_t)stack_top & 15));
+    register void* stack_top_reg __asm__("t0") = stack_top;
+    register void (*function_reg)(void*) __asm__("t1") = function;
+    register void* arg_reg __asm__("a0") = arg;
+    __asm__ volatile(
+        "mv sp, %0\n\t"
+        "li s0, 0\n\t"
+        "jalr ra, 0(%1)\n\t"
+        "ebreak"
+        :
+        : "r"(stack_top_reg), "r"(function_reg), "r"(arg_reg)
+        : "memory");
+    __builtin_unreachable();
+}
+#define FILC_HAVE_CALL_ON_STACK 1
+#else
+#define FILC_HAVE_CALL_ON_STACK 0
+#endif
+
+struct one_thread_args {
+    int argc;
+    char** argv;
+    pizlonated_getter pizlonated___libc_start_main;
+    pizlonated_getter pizlonated_main;
+    filc_stack_limit stack_limit;
+};
+
+PAS_NO_RETURN static void one_thread_main(void* arg)
+{
+    struct one_thread_args* args = (struct one_thread_args*)arg;
+    really_start_program(
+        args->stack_limit, args->argc, args->argv, args->pizlonated___libc_start_main,
+        args->pizlonated_main);
+    PAS_ASSERT(!"Should not get here");
+    __builtin_unreachable();
+}
+
+/* In one-thread mode, instead of starting a thread for main, map a stack of a constant 8 MiB (the
+   size the phony main thread gets when RLIMIT_STACK has no bound) and move this thread onto it.
+   The runtime does not read RLIMIT_STACK in the mode (OSSV-1337): the model that OSS Verify's
+   check 2 reads covers prlimit64 only for RLIMIT_CORE. The stack limit comes from the mapped
+   region: filc_compute_stack_limit() would call musl's pthread_getattr_np(), which probes the
+   first thread's stack with mremap. */
+PAS_NO_RETURN static void start_program_on_first_thread(
+    int argc, char** argv,
+    pizlonated_getter pizlonated___libc_start_main,
+    pizlonated_getter pizlonated_main)
+{
+    static const size_t stack_slack = 32768;
+    static const size_t one_thread_stack_size = (size_t)8 * 1024 * 1024;
+
+    PAS_ASSERT(FILC_HAVE_CALL_ON_STACK);
+
+    size_t stack_size = one_thread_stack_size;
+    PAS_ASSERT(stack_size >= (size_t)PTHREAD_STACK_MIN);
+    PAS_ASSERT(stack_size > 2 * stack_slack);
+
+    size_t page_size = (size_t)getpagesize();
+    stack_size = (stack_size + page_size - 1) & ~(page_size - 1);
+    size_t guard_size = page_size;
+
+    /* A guard page below the stack: reserve the whole region with no access, then make the stack
+       part read-write in place. */
+    char* region = (char*)mmap(pas_page_malloc_take_mmap_hint(guard_size + stack_size),
+                               guard_size + stack_size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    PAS_ASSERT(region != (char*)MAP_FAILED);
+    char* stack = region + guard_size;
+    PAS_ASSERT(mmap(stack, stack_size, PROT_READ | PROT_WRITE,
+                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == stack);
+
+    struct one_thread_args args;
+    args.argc = argc;
+    args.argv = argv;
+    args.pizlonated___libc_start_main = pizlonated___libc_start_main;
+    args.pizlonated_main = pizlonated_main;
+    args.stack_limit.stack_limit = stack + stack_slack;
+    args.stack_limit.stack_top = stack + stack_size;
+
+    /* args stays valid: this frame is never popped. */
+    call_on_stack(stack + stack_size, one_thread_main, &args);
+}
+
 void filc_start_program(int argc, char** argv,
                         pizlonated_getter pizlonated___libc_start_main,
                         pizlonated_getter pizlonated_main)
 {
+    if (filc_one_thread_mode)
+        start_program_on_first_thread(argc, argv, pizlonated___libc_start_main, pizlonated_main);
+
     if (PAS_GLIBC) {
         /* I trust glibc's main thread stack size measurement. But, I know that it won't work during
            system startup. */

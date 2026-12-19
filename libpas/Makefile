@@ -53,7 +53,13 @@ ifneq ($(FILCARCH),$(ARCH))
 # on the command line still wins over file assignments.
 FILC_LIB_DIR = $(FILC_OUTPUT_ROOT)/lib-$(FILCARCH)
 BUILDDIR = build-$(FILCARCH)
+ifeq ($(FILCARCH),riscv64)
+# riscv64 (build_riscv64.sh): RV64G without compressed instructions, with the
+# double-float ABI, and the musl target triple.
+CROSS_TARGET_FLAGS = --target=riscv64-unknown-linux-musl -march=rv64g -mabi=lp64d
+else
 CROSS_TARGET_FLAGS = --target=$(FILCARCH)-linux-gnu
+endif
 
 else
 

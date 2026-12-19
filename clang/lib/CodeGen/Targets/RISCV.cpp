@@ -509,6 +509,26 @@ ABIArgInfo RISCVABIInfo::classifyArgumentType(QualType Ty, bool IsFixed,
   // Aggregates which are <= 2*XLen will be passed in registers if possible,
   // so coerce to integers.
   if (Size <= 2 * XLen) {
+    // Fil-C: variadic arguments are snapshotted by the pizlonator using the IR
+    // argument types at the call site, and the callee reads them back with
+    // llvm.va_arg of the aggregate's memory type (see EmitVAArg below). So
+    // pass an unnamed aggregate in its natural representation, as one IR
+    // argument (the same change as in AArch64.cpp).
+    if (!IsFixed) {
+      ABIArgInfo AI = ABIArgInfo::getDirect();
+      AI.setCanBeFlattened(false);
+      return AI;
+    }
+    // Fil-C: a coercion to integers loses the capability of each pointer in
+    // the aggregate. When the aggregate's words are 8-byte aligned, coerce to
+    // pointers instead; an integer stored through a pointer-typed word keeps
+    // its value (the same change as in AArch64.cpp).
+    if (XLen == 64 && getContext().getTypeAlignInChars(Ty).getQuantity() >= 8) {
+      llvm::Type *PtrTy = llvm::PointerType::get(getVMContext(), 0);
+      if (Size <= XLen)
+        return ABIArgInfo::getDirect(PtrTy);
+      return ABIArgInfo::getDirect(llvm::ArrayType::get(PtrTy, 2));
+    }
     unsigned Alignment = getContext().getTypeAlign(Ty);
 
     // Use a single XLen int if possible, 2*XLen if 2*XLen alignment is
@@ -524,7 +544,9 @@ ABIArgInfo RISCVABIInfo::classifyArgumentType(QualType Ty, bool IsFixed,
           llvm::IntegerType::get(getVMContext(), XLen), 2));
     }
   }
-  return getNaturalAlignIndirect(Ty, /*ByVal=*/false);
+  // Fil-C: variadic arguments must be byval, since EmitVAArg reads them out of
+  // the varargs snapshot by value.
+  return getNaturalAlignIndirect(Ty, /*ByVal=*/!IsFixed);
 }
 
 ABIArgInfo RISCVABIInfo::classifyReturnType(QualType RetTy) const {
@@ -542,26 +564,17 @@ ABIArgInfo RISCVABIInfo::classifyReturnType(QualType RetTy) const {
 
 RValue RISCVABIInfo::EmitVAArg(CodeGenFunction &CGF, Address VAListAddr,
                                QualType Ty, AggValueSlot Slot) const {
-  CharUnits SlotSize = CharUnits::fromQuantity(XLen / 8);
-
   // Empty records are ignored for parameter passing purposes.
-  if (isEmptyRecord(getContext(), Ty, true))
+  if (isEmptyRecord(getContext(), Ty, true) &&
+      getContext().getTypeSize(Ty) == 0)
     return Slot.asRValue();
 
-  auto TInfo = getContext().getTypeInfoInChars(Ty);
-
-  // TODO: To be compatible with GCC's behaviors, we force arguments with
-  // 2×XLEN-bit alignment and size at most 2×XLEN bits like `long long`,
-  // `unsigned long long` and `double` to have 4-byte alignment. This
-  // behavior may be changed when RV32E/ILP32E is ratified.
-  if (EABI && XLen == 32)
-    TInfo.Align = std::min(TInfo.Align, CharUnits::fromQuantity(4));
-
-  // Arguments bigger than 2*Xlen bytes are passed indirectly.
-  bool IsIndirect = TInfo.Width > 2 * SlotSize;
-
-  return emitVoidPtrVAArg(CGF, VAListAddr, Ty, IsIndirect, TInfo, SlotSize,
-                          /*AllowHigherAlign=*/true, Slot);
+  // Fil-C: the pizlonator lowers llvm.va_arg to a read from the snapshot of
+  // the variadic arguments (as for X86_64 and AArch64).
+  return CGF.EmitLoadOfAnyValue(
+      CGF.MakeAddrLValue(
+          EmitVAArgInstr(CGF, VAListAddr, Ty, ABIArgInfo::getDirect()), Ty),
+      Slot);
 }
 
 ABIArgInfo RISCVABIInfo::extendType(QualType Ty, llvm::Type *CoerceTy) const {

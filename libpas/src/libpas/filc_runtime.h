@@ -1462,6 +1462,23 @@ PAS_API extern bool filc_verbose_stop_the_world;
 PAS_API extern unsigned filc_dump_heap_on_signal;
 PAS_API extern unsigned filc_dump_stacks_on_signal;
 
+/* One-thread mode (OSSV-1336). The link selects it: an object that the link adds calls
+   filc_select_one_thread_mode() from a constructor, before the runtime starts. In this mode, the
+   program runs on the process's first thread alone: filc_start_program moves the first thread onto a
+   mapped stack instead of starting a thread for main, the runtime starts no collector, scavenger or
+   worker thread, and the collector runs on the program's thread at a pollcheck. A program in this
+   mode cannot create threads. */
+PAS_API extern bool filc_one_thread_mode;
+PAS_API void filc_select_one_thread_mode(void);
+/* One-thread mode (OSSV-1337): the first address the runtime's own mmaps ask for, as a hint
+   (pas_page_malloc_mmap_hint). 128 GiB: below the 256 GiB of a riscv64 Sv39 user address space, far
+   above a static program's image and break, and far below where Linux and qemu-user place mappings
+   with no hint. */
+#define FILC_ONE_THREAD_MMAP_HINT ((uintptr_t)0x2000000000)
+/* One-thread mode: the heap passed its threshold. Request a pollcheck of the program's thread, so
+   that its next pollcheck runs the collector. Called by fugc's trigger callback. */
+PAS_API void filc_request_pollcheck_for_collection(void);
+
 typedef filc_ptr* filc_global_initialization_key;
 
 static inline filc_global_initialization_work_item

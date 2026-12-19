@@ -677,7 +677,7 @@ static inline filc_bool zcan_va_arg(__builtin_va_list list)
 {
 #ifdef __x86_64__
     return zvalinbounds(*(void**)list, 8);
-#elif defined(__aarch64__)
+#elif defined(__aarch64__) || (defined(__riscv) && __riscv_xlen == 64)
     return zvalinbounds(list, 8);
 #else
 #error "Bad architecture"

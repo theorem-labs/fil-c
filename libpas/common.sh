@@ -33,7 +33,9 @@ case `uname -s` in
         ;;
 esac
 
-case `uname -m` in
+# FILC_TARGET_ARCH selects a cross build (build_riscv64.sh sets it to
+# riscv64); by default the build is for the machine that runs it.
+case "${FILC_TARGET_ARCH:-`uname -m`}" in
     amd64|x86_64)
         ARCH=x86_64
         LLVMARCH=X86
@@ -41,6 +43,10 @@ case `uname -m` in
     arm64|aarch64)
         ARCH=aarch64
         LLVMARCH=AArch64
+        ;;
+    riscv64)
+        ARCH=riscv64
+        LLVMARCH=RISCV
         ;;
     *)
         echo "Unsupported arch"

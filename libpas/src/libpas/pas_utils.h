@@ -210,6 +210,14 @@ static PAS_ALWAYS_INLINE unsigned pas_depend_impl(uintptr_t input, int cpu_only)
                   : [out] "=r"(output)
                   : [in] "r"(input)
                   : "memory");
+#elif PAS_RISCV
+    /* RVWMO also orders a load before a later load whose address depends on it
+       syntactically, so the same magical zero works here. */
+    PAS_UNUSED_PARAM(cpu_only);
+    asm volatile ("xor %[out], %[in], %[in]"
+                  : [out] "=r"(output)
+                  : [in] "r"(input)
+                  : "memory");
 #else
     PAS_UNUSED_PARAM(input);
     // No dependency is needed for this architecture.
@@ -994,7 +1002,7 @@ static inline void* pas_compare_and_swap_ptr_strong(void* ptr, const void* old_v
 /* Block loads or stores after this from getting hoisted above some prior load. */
 static PAS_ALWAYS_INLINE void pas_fence_after_load(void)
 {
-    if (PAS_ARM)
+    if (PAS_ARM || PAS_RISCV)
         pas_fence();
     else
         pas_compiler_fence();
@@ -1006,8 +1014,12 @@ static PAS_ALWAYS_INLINE void pas_store_store_fence(void)
 #if PAS_COMPILER(MSVC)
         /* Sadly, MSVC can do no better than this. */
         MemoryBarrier();
-#else
+#elif PAS_ARM
         asm volatile ("dmb ishst" : : : "memory");
+#endif
+    } else if (PAS_RISCV) {
+#if PAS_RISCV
+        asm volatile ("fence w, w" : : : "memory");
 #endif
     } else
         pas_compiler_fence();
@@ -1015,7 +1027,7 @@ static PAS_ALWAYS_INLINE void pas_store_store_fence(void)
 
 static PAS_ALWAYS_INLINE void pas_load_load_fence(void)
 {
-    if (PAS_ARM)
+    if (PAS_ARM || PAS_RISCV)
         pas_fence();
     else
         pas_compiler_fence();
@@ -1070,10 +1082,66 @@ static inline uintptr_t pas_pair_high(pas_pair pair)
 
 #endif
 
+#if PAS_RISCV
+/* RV64G has no 128-bit compare-and-swap (and no 128-bit atomic load or store).
+   Every pair operation below takes one global spin lock instead. A pair store
+   writes the high word, then the low word, with a store-store fence between
+   them, the same order as the plain two-word stores of flight pointers
+   (filc_flight_ptr_store_without_barrier) and the order that the lock-free
+   readers of pas_lock_free_read_ptr_ptr_hashtable need. */
+PAS_API extern unsigned pas_pair_lock_word;
+
+static PAS_ALWAYS_INLINE void pas_pair_lock(void)
+{
+    while (__atomic_exchange_n(&pas_pair_lock_word, 1, __ATOMIC_SEQ_CST)) {
+        while (__atomic_load_n(&pas_pair_lock_word, __ATOMIC_RELAXED))
+            asm volatile ("" : : : "memory");
+    }
+}
+
+static PAS_ALWAYS_INLINE void pas_pair_unlock(void)
+{
+    __atomic_store_n(&pas_pair_lock_word, 0, __ATOMIC_SEQ_CST);
+}
+
+static PAS_ALWAYS_INLINE pas_pair pas_pair_load_locked(void* raw_ptr)
+{
+    uintptr_t* words = (uintptr_t*)raw_ptr;
+    return pas_pair_create(__atomic_load_n(words, __ATOMIC_RELAXED),
+                           __atomic_load_n(words + 1, __ATOMIC_RELAXED));
+}
+
+static PAS_ALWAYS_INLINE void pas_pair_store_locked(void* raw_ptr, pas_pair value)
+{
+    uintptr_t* words = (uintptr_t*)raw_ptr;
+    __atomic_store_n(words + 1, pas_pair_high(value), __ATOMIC_RELAXED);
+    asm volatile ("fence w, w" : : : "memory");
+    __atomic_store_n(words, pas_pair_low(value), __ATOMIC_RELAXED);
+}
+
+static inline pas_pair pas_compare_and_swap_pair_strong_riscv(void* raw_ptr,
+                                                              pas_pair old_value,
+                                                              pas_pair new_value)
+{
+    pas_pair result;
+    pas_pair_lock();
+    result = pas_pair_load_locked(raw_ptr);
+    if (pas_pair_low(result) == pas_pair_low(old_value)
+        && pas_pair_high(result) == pas_pair_high(old_value))
+        pas_pair_store_locked(raw_ptr, new_value);
+    pas_pair_unlock();
+    return result;
+}
+#endif /* PAS_RISCV */
+
 static inline bool pas_compare_and_swap_pair_weak(void* raw_ptr,
                                                   pas_pair old_value, pas_pair new_value)
 {
-#if PAS_COMPILER(MSVC)
+#if PAS_RISCV
+    pas_pair result = pas_compare_and_swap_pair_strong_riscv(raw_ptr, old_value, new_value);
+    return pas_pair_low(result) == pas_pair_low(old_value)
+        && pas_pair_high(result) == pas_pair_high(old_value);
+#elif PAS_COMPILER(MSVC)
     return InterlockedCompareExchange128(
         (LONG64 volatile*)(uintptr_t)raw_ptr, new_value.high, new_value.low, (LONG64*)&old_value);
 #elif PAS_COMPILER(ARM64_ATOMICS_LL_SC)
@@ -1127,7 +1195,9 @@ static inline bool pas_compare_and_swap_pair_weak(void* raw_ptr,
 static inline pas_pair pas_compare_and_swap_pair_strong(void* raw_ptr,
                                                         pas_pair old_value, pas_pair new_value)
 {
-#if PAS_COMPILER(MSVC)
+#if PAS_RISCV
+    return pas_compare_and_swap_pair_strong_riscv(raw_ptr, old_value, new_value);
+#elif PAS_COMPILER(MSVC)
     InterlockedCompareExchange128(
         (LONG64 volatile*)(uintptr_t)raw_ptr, new_value.high, new_value.low, (LONG64*)&old_value);
     return old_value;
@@ -1177,7 +1247,13 @@ static inline pas_pair pas_compare_and_swap_pair_strong(void* raw_ptr,
 
 static inline pas_pair pas_atomic_load_pair(void* raw_ptr)
 {
-#if PAS_COMPILER(MSVC) || PAS_X86_64
+#if PAS_RISCV
+    pas_pair result;
+    pas_pair_lock();
+    result = pas_pair_load_locked(raw_ptr);
+    pas_pair_unlock();
+    return result;
+#elif PAS_COMPILER(MSVC) || PAS_X86_64
     return pas_compare_and_swap_pair_strong(raw_ptr, pas_pair_create(0, 0), pas_pair_create(0, 0));
 #elif PAS_COMPILER(CLANG)
     /* Since it is __ATOMIC_RELAXED, we do not need to care about memory barrier even when the implementation uses LL/SC. */
@@ -1189,7 +1265,13 @@ static inline pas_pair pas_atomic_load_pair(void* raw_ptr)
 
 static inline pas_pair pas_atomic_load_pair_relaxed(void* raw_ptr)
 {
-#if PAS_COMPILER(MSVC) || PAS_X86_64
+#if PAS_RISCV
+    pas_pair result;
+    pas_pair_lock();
+    result = pas_pair_load_locked(raw_ptr);
+    pas_pair_unlock();
+    return result;
+#elif PAS_COMPILER(MSVC) || PAS_X86_64
     return pas_compare_and_swap_pair_strong(raw_ptr, pas_pair_create(0, 0), pas_pair_create(0, 0));
 #elif PAS_COMPILER(CLANG)
     /* Since it is __ATOMIC_RELAXED, we do not need to care about memory barrier even when the implementation uses LL/SC. */
@@ -1201,7 +1283,11 @@ static inline pas_pair pas_atomic_load_pair_relaxed(void* raw_ptr)
 
 static inline void pas_atomic_store_pair(void* raw_ptr, pas_pair value)
 {
-#if PAS_COMPILER(MSVC) || PAS_X86_64
+#if PAS_RISCV
+    pas_pair_lock();
+    pas_pair_store_locked(raw_ptr, value);
+    pas_pair_unlock();
+#elif PAS_COMPILER(MSVC) || PAS_X86_64
     for (;;) {
         pas_pair old_value;
 
@@ -1233,7 +1319,11 @@ static inline void pas_atomic_store_pair(void* raw_ptr, pas_pair value)
 
 static inline void pas_atomic_store_pair_relaxed(void* raw_ptr, pas_pair value)
 {
-#if PAS_COMPILER(MSVC) || PAS_X86_64
+#if PAS_RISCV
+    pas_pair_lock();
+    pas_pair_store_locked(raw_ptr, value);
+    pas_pair_unlock();
+#elif PAS_COMPILER(MSVC) || PAS_X86_64
     for (;;) {
         pas_pair old_value;
 
@@ -1817,6 +1907,34 @@ static inline void pas_restore_float_environment(
 {
     __asm__ volatile ("msr fpcr, %0" : : "r" (environment->fpcr));
     __asm__ volatile ("msr fpsr, %0" : : "r" (environment->fpsr));
+}
+
+#elif defined(__riscv)
+
+/* RISC-V keeps the rounding mode (frm) and the cumulative exception flags
+   (fflags) in the fcsr. RISC-V has no floating-point traps. A zero fcsr means
+   round-to-nearest with no flags raised. */
+struct pas_saved_float_environment {
+    uint32_t fcsr;
+};
+
+static inline void pas_save_float_environment(
+    pas_saved_float_environment* environment)
+{
+    uint32_t fcsr;
+    __asm__ volatile ("frcsr %0" : "=r" (fcsr) : : "memory");
+    environment->fcsr = fcsr;
+}
+
+static inline void pas_set_float_environment_to_libpas_default(void)
+{
+    __asm__ volatile ("fscsr zero" : : : "memory");
+}
+
+static inline void pas_restore_float_environment(
+    const pas_saved_float_environment* environment)
+{
+    __asm__ volatile ("fscsr %0" : : "r" (environment->fcsr) : "memory");
 }
 
 #else

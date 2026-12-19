@@ -21,9 +21,11 @@
 # (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE. 
 
+FILC_OUTPUT_ROOT ?= $(abspath ../pizfix)
+
 FILSRCHEADERS = $(wildcard ../filc/include/*.h)
 FILHEADERS = \
-	$(patsubst %.h,../pizfix/stdfil-include/%.h,$(notdir $(FILSRCHEADERS)))
+	$(patsubst %.h,$(FILC_OUTPUT_ROOT)/stdfil-include/%.h,$(notdir $(FILSRCHEADERS)))
 ALLHEADERS = $(FILHEADERS)
 
 all: $(ALLHEADERS)
@@ -31,6 +33,6 @@ all: $(ALLHEADERS)
 clean:
 	rm -f $(ALLHEADERS)
 
-../pizfix/stdfil-include/%.h: ../filc/include/%.h
+$(FILC_OUTPUT_ROOT)/stdfil-include/%.h: ../filc/include/%.h
 	cp $< $@
 

@@ -36,6 +36,10 @@
 PAS_BEGIN_EXTERN_C;
 
 PAS_API extern size_t pas_page_malloc_num_allocated_bytes;
+/* When it is not 0, the address that the next page allocation gives mmap as its hint (not
+   MAP_FIXED); each allocation moves it up by the size it maps. 0 (the default) gives mmap no hint.
+   Fil-C's one-thread mode sets it (OSSV-1337). */
+PAS_API extern uintptr_t pas_page_malloc_mmap_hint;
 PAS_API extern size_t pas_page_malloc_cached_alignment;
 PAS_API extern size_t pas_page_malloc_cached_alignment_shift;
 #if PAS_OS(DARWIN)
@@ -43,6 +47,10 @@ PAS_API extern bool pas_page_malloc_decommit_zero_fill;
 #endif /* PAS_OS(DARWIN) */
 
 PAS_API size_t pas_real_page_size(void);
+
+/* The hint for an mmap of size bytes (pas_page_malloc_mmap_hint, then moved up by size rounded up
+   to the page size), or NULL when pas_page_malloc_mmap_hint is 0. */
+PAS_API void* pas_page_malloc_take_mmap_hint(size_t size);
 
 PAS_API PAS_NEVER_INLINE size_t pas_page_malloc_alignment_slow(void);
 

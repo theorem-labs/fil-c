@@ -40,7 +40,11 @@ COSMO := $(wildcard $(COSMO_LIB_DIR)/libyolocosmo.a)
 
 ifneq ($(FILCARCH),$(shell uname -m))
 ARCHSUFFIX = -$(FILCARCH)
+ifeq ($(FILCARCH),riscv64)
+CROSS_TARGET_FLAGS = --target=riscv64-unknown-linux-musl -march=rv64g -mabi=lp64d
+else
 CROSS_TARGET_FLAGS = --target=$(FILCARCH)-linux-gnu
+endif
 # The aarch64 cross build (for the cosmo flavor) must not use x18 (the
 # aarch64 platform register) or x28 (cosmo's TIB register) as scratch: the
 # unwinder runs beneath pizlonated frames and calls the pizlonated

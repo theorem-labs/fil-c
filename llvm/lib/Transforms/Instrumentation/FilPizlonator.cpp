@@ -2656,6 +2656,7 @@ class Pizlonator {
     case Triple::aarch64:
       return 65536;
     case Triple::x86_64:
+    case Triple::riscv64:
       return 4096;
     default:
       report_fatal_error("Unknown arch");
@@ -8422,6 +8423,7 @@ class Pizlonator {
           StringRef SPName;
           switch (Arch) {
           case Triple::aarch64:
+          case Triple::riscv64:
             SPName = "sp";
             break;
           case Triple::x86_64:
@@ -16539,6 +16541,27 @@ public:
       StoreStoreFenceAsm =
           InlineAsm::get(FunctionType::get(VoidTy, false),
                          "dmb ishst",
+                         "~{memory}",
+                         /*hasSideEffects=*/true);
+      break;
+    case Triple::riscv64:
+      // Load the stack limit, and go to filc_stack_overflow_failure if sp is
+      // below it. "tail" reaches the whole address space (auipc+jalr through
+      // t1), where a plain "j" only reaches +-1 MiB. Clobber t2 too, because
+      // the assembler uses it in place of t1 when Zicfilp is on.
+      StackCheckAsm =
+          InlineAsm::get(FunctionType::get(RawPtrTy, {RawPtrTy}, false),
+                         "ld $0, 0($1)\n\t"
+                         "bgeu sp, $0, 1f\n\t"
+                         "tail filc_stack_overflow_failure\n\t"
+                         "1:",
+                         "=&r,r,~{x6},~{x7},~{memory}",
+                         /*hasSideEffects=*/true);
+      // RVWMO may reorder two stores; the collector needs the object header
+      // stores to be visible before the stores that publish the object.
+      StoreStoreFenceAsm =
+          InlineAsm::get(FunctionType::get(VoidTy, false),
+                         "fence w, w",
                          "~{memory}",
                          /*hasSideEffects=*/true);
       break;

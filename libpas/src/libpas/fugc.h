@@ -319,5 +319,14 @@ PAS_API bool fugc_is_verifying(void);
 
 PAS_API void fugc_dump_setup(void);
 
+/* One-thread mode (OSSV-1336): the collector runs on the program's thread. */
+
+/* True when the heap passed its threshold and no cycle has run since. */
+PAS_API extern bool fugc_one_thread_cycle_pending;
+
+/* Called by filc_pollcheck_slow() on the program's thread, after filc_exit() and before
+   filc_enter(): if a cycle is pending, run it to its end on this thread. */
+PAS_API void fugc_one_thread_collect_if_pending(void);
+
 #endif /* FUGC_H */
 

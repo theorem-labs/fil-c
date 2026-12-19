@@ -69,9 +69,22 @@
 #define CRASH_GPR5 "x21"
 #define CRASH_GPR6 "x22"
 
+#elif PAS_RISCV
+
+/* ebreak raises SIGTRAP, as int3 and brk do. */
+#define CRASH_INST "ebreak"
+
+#define CRASH_GPR0 "t0"
+#define CRASH_GPR1 "t1"
+#define CRASH_GPR2 "t2"
+#define CRASH_GPR3 "t3"
+#define CRASH_GPR4 "t4"
+#define CRASH_GPR5 "t5"
+#define CRASH_GPR6 "t6"
+
 #endif
 
-#if PAS_X86_64 || PAS_ARM64
+#if PAS_X86_64 || PAS_ARM64 || PAS_RISCV
 
 PAS_NEVER_INLINE PAS_NO_RETURN static void pas_crash_with_info_impl(uint64_t reason, uint64_t misc1, uint64_t misc2, uint64_t misc3, uint64_t misc4, uint64_t misc5, uint64_t misc6)
 {
@@ -92,6 +105,10 @@ PAS_IGNORE_WARNINGS_BEGIN("unused-parameter");
 PAS_NEVER_INLINE PAS_NO_RETURN static void pas_crash_with_info_impl(uint64_t reason, uint64_t misc1, uint64_t misc2, uint64_t misc3, uint64_t misc4, uint64_t misc5, uint64_t misc6) { __builtin_trap(); }
 PAS_IGNORE_WARNINGS_END;
 
+#endif
+
+#if PAS_RISCV
+unsigned pas_pair_lock_word;
 #endif
 
 pas_system_thread_id pas_panicking_thread = PAS_NULL_SYSTEM_THREAD_ID;

@@ -570,12 +570,26 @@ static void scribble_object_callback(void* allocation, void* arg)
     memset(start, 0xac, size);
 }
 
-static void wait_and_start_marking(void)
+static void assert_ready_to_start_marking(void)
 {
     PAS_ASSERT(!filc_current_marking_state);
     PAS_ASSERT(!fugc_has_unfinished_census);
     PAS_ASSERT(current_collector_state == collector_waiting);
     PAS_ASSERT(completed_cycle <= requested_cycle);
+}
+
+static bool cycle_is_due(void)
+{
+    return completed_cycle != requested_cycle
+        || verse_heap_live_bytes >= verse_heap_live_bytes_trigger_threshold
+        || fugc_rage_mode;
+}
+
+static void start_marking(void);
+
+static void wait_and_start_marking(void)
+{
+    assert_ready_to_start_marking();
 
     if (fugc_verbose >= VERBOSE_PHASES) {
         pas_log("[%d] fugc: waiting with threshold %zu bytes, currently at %zu.\n",
@@ -600,6 +614,22 @@ static void wait_and_start_marking(void)
         PAS_ASSERT(completed_cycle <= requested_cycle);
     }
 
+    start_marking();
+}
+
+/* One-thread mode: the entry beside wait_and_start_marking() that does not wait. It starts a cycle
+   and returns true if one is due, and returns false at once if none is. */
+static bool start_marking_if_due(void)
+{
+    assert_ready_to_start_marking();
+    if (!cycle_is_due())
+        return false;
+    start_marking();
+    return true;
+}
+
+static void start_marking(void)
+{
     verse_heap_live_bytes_trigger_threshold = SIZE_MAX;
 
     if (fugc_verbose >= VERBOSE_CYCLES)
@@ -1503,8 +1533,75 @@ static pas_thread_return_type collector_thread(void* arg)
     return PAS_THREAD_RETURN_VALUE;
 }
 
+bool fugc_one_thread_cycle_pending = false;
+
+/* One-thread mode: run one cycle on the program's thread, if one is due, from its start to the
+   collector's waiting state. The thread must be exited: each soft handshake then runs its callback
+   for the thread itself, and no Fil-C code runs while the cycle runs, so the cycle stops the
+   program while it collects. With one worker (fugc_threads_override == 1), the parallel work runs
+   here too and starts no thread. */
+static void one_thread_collect(void)
+{
+    PAS_ASSERT(filc_one_thread_mode);
+    filc_assert_my_thread_is_not_entered();
+    PAS_ASSERT(!collector_control_request);
+    PAS_ASSERT(num_workers == 1);
+
+    fugc_one_thread_cycle_pending = false;
+
+    if (!start_marking_if_due())
+        return;
+
+    while (current_collector_state != collector_waiting) {
+        PAS_ASSERT(!collector_control_request);
+        switch (current_collector_state) {
+        case collector_waiting:
+            PAS_ASSERT(!"Not reached");
+            break;
+        case collector_marking:
+            mark_and_start_censusing();
+            break;
+        case collector_censusing:
+            census_and_start_reviving();
+            break;
+        case collector_reviving:
+            revive_and_start_remarking();
+            break;
+        case collector_remarking:
+            remark_and_start_recensusing();
+            break;
+        case collector_recensusing:
+            recensus_and_start_destructing();
+            break;
+        case collector_destructing:
+            destruct_and_start_scribbling();
+            break;
+        case collector_scribbling:
+            scribble_and_start_sweeping();
+            break;
+        case collector_sweeping:
+            sweep_and_end();
+            break;
+        }
+    }
+}
+
+void fugc_one_thread_collect_if_pending(void)
+{
+    PAS_ASSERT(filc_one_thread_mode);
+    if (!fugc_one_thread_cycle_pending)
+        return;
+    one_thread_collect();
+}
+
 static void trigger_callback(void)
 {
+    if (filc_one_thread_mode) {
+        /* The heap passed its threshold: collect at the program thread's next pollcheck. */
+        fugc_one_thread_cycle_pending = true;
+        filc_request_pollcheck_for_collection();
+        return;
+    }
     pas_system_mutex_lock(&collector_thread_state_lock);
     pas_system_condition_broadcast(&collector_thread_state_cond);
     pas_system_mutex_unlock(&collector_thread_state_lock);
@@ -1522,6 +1619,13 @@ static void create_thread(void)
 
 void fugc_initialize_settings(void)
 {
+    if (filc_one_thread_mode) {
+        /* One thread: the collector's work runs on the program's thread. This also avoids the
+           sched_getaffinity call of sysconf(_SC_NPROCESSORS_ONLN). */
+        fugc_number_of_cores = 1;
+        return;
+    }
+
     fugc_number_of_cores = sysconf(_SC_NPROCESSORS_ONLN);
     PAS_ASSERT(fugc_number_of_cores >= 1);
 
@@ -1602,6 +1706,11 @@ void fugc_initialize_collector(void)
                 pas_getpid(), verse_heap_live_bytes);
     }
 
+    if (filc_one_thread_mode) {
+        /* No collector thread in one-thread mode. */
+        return;
+    }
+
     collector_thread_is_running = true;
     create_thread();
 }
@@ -1609,6 +1718,13 @@ void fugc_initialize_collector(void)
 void fugc_suspend(void)
 {
     pas_system_mutex_lock(&collector_thread_state_lock);
+    if (filc_one_thread_mode) {
+        /* There is no collector thread to stop. A cycle never runs while the program's thread
+           is in the runtime's fork code, because cycles run on that thread. */
+        collector_suspend_count++;
+        pas_system_mutex_unlock(&collector_thread_state_lock);
+        return;
+    }
     PAS_ASSERT(!threads_locked);
     if (collector_suspend_count++) {
         pas_system_mutex_unlock(&collector_thread_state_lock);
@@ -1628,6 +1744,12 @@ void fugc_suspend(void)
 void fugc_resume(void)
 {
     pas_system_mutex_lock(&collector_thread_state_lock);
+    if (filc_one_thread_mode) {
+        PAS_ASSERT(collector_suspend_count);
+        collector_suspend_count--;
+        pas_system_mutex_unlock(&collector_thread_state_lock);
+        return;
+    }
     PAS_ASSERT(!threads_locked);
     if (--collector_suspend_count) {
         pas_system_mutex_unlock(&collector_thread_state_lock);
@@ -1716,6 +1838,10 @@ void fugc_lock_threads(void)
 void fugc_handshake(void (*callback)(void* arg), void* arg)
 {
     PAS_ASSERT(callback);
+    if (filc_one_thread_mode) {
+        /* No collector thread to handshake with. */
+        return;
+    }
     pas_system_mutex_lock(&collector_thread_state_lock);
     /* FIXME: Maybe it's better to wait until threads are not suspended? */
     PAS_ASSERT(!collector_suspend_count);
@@ -1781,6 +1907,11 @@ static uint64_t request_impl(uint64_t offset)
     size_t result = requested_cycle;
     pas_system_condition_broadcast(&collector_thread_state_cond);
     pas_system_mutex_unlock(&collector_thread_state_lock);
+    if (filc_one_thread_mode) {
+        /* No collector thread: run the requested cycles now, on this (exited) thread. */
+        while (completed_cycle < result)
+            one_thread_collect();
+    }
     return result;
 }
 
@@ -1796,6 +1927,16 @@ uint64_t fugc_request_fresh(void)
 
 void fugc_wait(uint64_t cycle)
 {
+    if (filc_one_thread_mode) {
+        /* No collector thread would ever end this cycle: run cycles now, on this (exited)
+           thread, until it has ended. */
+        while (completed_cycle < cycle) {
+            if (completed_cycle == requested_cycle)
+                requested_cycle++;
+            one_thread_collect();
+        }
+        return;
+    }
     pas_system_mutex_lock(&collector_thread_state_lock);
     while (completed_cycle < cycle)
         pas_system_condition_wait(&collector_thread_state_cond, &collector_thread_state_lock);

@@ -23,7 +23,11 @@
 
 	.text
 	.globl filc_stack_overflow_failure
+#if defined(__riscv)
+	.p2align 4
+#else
 	.p2align 4, 0x90
+#endif
 	.type filc_stack_overflow_failure,@function
         
         # This special function is jmped to by the compiler-generated stack height check. Because we
@@ -57,6 +61,12 @@ filc_stack_overflow_failure:
 	xorl %eax, %eax
 	lock cmpxchgb %cl, lock(%rip)
 	jne .Lretry_lock
+#elif defined(__riscv) && __riscv_xlen == 64
+	li t1, 1
+	lla t0, lock
+.Lretry_lock:
+	amoswap.w.aq t2, t1, (t0)
+	bnez t2, .Lretry_lock
 #else
 #error "Unsupported architecture"
 #endif
@@ -72,6 +82,9 @@ filc_stack_overflow_failure:
 #elif defined(__x86_64__)
 	leaq failure_stack+8192(%rip), %rsp
 	call filc_stack_overflow_failure_impl@PLT
+#elif defined(__riscv) && __riscv_xlen == 64
+	lla sp, failure_stack+8192
+	tail filc_stack_overflow_failure_impl
 #else
 #error "Unsupported architecture"
 #endif
@@ -79,7 +92,12 @@ filc_stack_overflow_failure:
         # This is the simple spinlock we use to protect the failure_stack.
 	.type lock,@object
 	.local lock
+#if defined(__riscv)
+	# RV64G has word and doubleword atomics only.
+	.comm lock,4,4
+#else
 	.comm lock,1,1
+#endif
 
         # We execute the panic using this buffer as our stack. Note that the 8192 size has to match
         # what we add, above.

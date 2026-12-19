@@ -205,13 +205,17 @@ public:
       : RISCVTargetInfo(Triple, Opts) {
     LongWidth = LongAlign = PointerWidth = PointerAlign = 64;
     IntMaxType = Int64Type = SignedLong;
-    resetDataLayout("e-m:e-p:64:64-i64:64-i128:128-n32:64-S128");
+    // Fil-C: the layout before the pizlonator marks address space 0 as
+    // non-integral; the layout after it is the target's own layout.
+    resetDataLayout("e-m:e-ni:0-p:64:64-i64:64-i128:128-n32:64-S128",
+                    "e-m:e-p:64:64-i64:64-i128:128-n32:64-S128", "");
   }
 
   bool setABI(const std::string &Name) override {
     if (Name == "lp64e") {
       ABI = Name;
-      resetDataLayout("e-m:e-p:64:64-i64:64-i128:128-n32:64-S64");
+      resetDataLayout("e-m:e-ni:0-p:64:64-i64:64-i128:128-n32:64-S64",
+                      "e-m:e-p:64:64-i64:64-i128:128-n32:64-S64", "");
       return true;
     }
 

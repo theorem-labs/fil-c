@@ -416,6 +416,23 @@ bool filc_verbose_stop_the_world = false;
 unsigned filc_dump_heap_on_signal = 0;
 unsigned filc_dump_stacks_on_signal = 0;
 
+bool filc_one_thread_mode = false;
+
+void filc_select_one_thread_mode(void)
+{
+    PAS_ASSERT(!is_initialized);
+    filc_one_thread_mode = true;
+    /* The scavenger is a thread. Turn it off before the first allocation that could start it. */
+    pas_scavenger_is_enabled = false;
+    /* The runtime's own mmaps (its page allocator, the stack and the guard page of the mode) ask for
+       addresses upward from here (OSSV-1337). OSS Verify's check 2 replays where the model places
+       each mmap with no hint: under the vdso, at the highest gap below the run's first such grant.
+       Under qemu-user the host puts such a grant among qemu's own mappings, which the trace does
+       not show, so a large one lands elsewhere and check 2 can no longer decide. A free hint is a
+       place that both the model and the kernel honour. */
+    pas_page_malloc_mmap_hint = FILC_ONE_THREAD_MMAP_HINT;
+}
+
 static const size_t stack_slack = 32768;
 
 static filc_stack_limit create_null_stack_limit(void)
@@ -634,6 +651,15 @@ void filc_initialize(filc_stack_limit stack_limit)
     
     fugc_parse_settings();
     filc_sampling_profiler_parse_settings();
+
+    if (filc_one_thread_mode) {
+        /* One collector worker: the collector's parallel work runs on the calling thread and starts
+           no worker thread. */
+        fugc_threads_override = 1;
+        pas_scavenger_is_enabled = false;
+        /* The sampling profiler is a thread, too. */
+        filc_sampling_profiler_enabled = false;
+    }
 
     bool should_dump_setup = false;
     filc_get_bool_env("FILC_DUMP_SETUP", &should_dump_setup);
@@ -942,6 +968,43 @@ void filc_soft_handshake_no_op_callback(filc_thread* my_thread, void* arg)
     PAS_ASSERT(!arg);
 }
 
+/* One-thread mode: make the entered program thread's next pollcheck take the slow path, with a
+   no-op pollcheck callback. filc_pollcheck_slow() then runs the pending collection between its
+   filc_exit() and filc_enter(). The thread is entered, so a signal cannot take its lock here. */
+static void request_collection_pollcheck(filc_thread* my_thread)
+{
+    PAS_ASSERT(filc_one_thread_mode);
+    PAS_ASSERT(my_thread->state & FILC_THREAD_STATE_ENTERED);
+    if (my_thread->state & FILC_THREAD_STATE_CHECK_REQUESTED)
+        return;
+    pas_system_mutex_lock(&my_thread->lock);
+    if (!(my_thread->state & FILC_THREAD_STATE_CHECK_REQUESTED)) {
+        PAS_ASSERT(!my_thread->pollcheck_callback);
+        PAS_ASSERT(!my_thread->pollcheck_arg);
+        my_thread->pollcheck_callback = filc_soft_handshake_no_op_callback;
+        my_thread->pollcheck_arg = NULL;
+        for (;;) {
+            uint8_t old_state = my_thread->state;
+            PAS_ASSERT(!(old_state & FILC_THREAD_STATE_CHECK_REQUESTED));
+            uint8_t new_state = old_state | FILC_THREAD_STATE_CHECK_REQUESTED;
+            if (pas_compare_and_swap_uint8_weak(&my_thread->state, old_state, new_state))
+                break;
+        }
+    }
+    pas_system_mutex_unlock(&my_thread->lock);
+}
+
+void filc_request_pollcheck_for_collection(void)
+{
+    PAS_ASSERT(filc_one_thread_mode);
+    if (!is_initialized)
+        return; /* filc_enter() requests it once the thread enters. */
+    filc_thread* my_thread = filc_get_my_thread();
+    if (!my_thread || !(my_thread->state & FILC_THREAD_STATE_ENTERED))
+        return; /* filc_enter() requests it once the thread enters. */
+    request_collection_pollcheck(my_thread);
+}
+
 void filc_soft_handshake(void (*callback)(filc_thread* my_thread, void* arg), void* arg)
 {
     static const bool verbose = false;
@@ -1093,6 +1156,12 @@ void filc_enter(filc_thread* my_thread)
     }
 
     PAS_ASSERT((my_thread->state & FILC_THREAD_STATE_ENTERED));
+
+    /* One-thread mode: a filc_exit() that is not a pollcheck's (a system call's, for example) runs
+       the collection's pollcheck callback and clears the request. Request the pollcheck again, so
+       that the pending collection runs at the next pollcheck. */
+    if (PAS_UNLIKELY(filc_one_thread_mode) && fugc_one_thread_cycle_pending)
+        request_collection_pollcheck(my_thread);
 }
 
 static uintptr_t heap_dump_count = 0;
@@ -1714,6 +1783,9 @@ PAS_NEVER_INLINE void filc_pollcheck_slow(filc_thread* my_thread, const filc_ori
     /* This could be made more efficient, but even if it was, we'd need to have an exit path for the
        STOP_REQUESTED case. */
     filc_exit(my_thread);
+    /* One-thread mode: the collector runs here, on the program's thread, while it is exited. */
+    if (PAS_UNLIKELY(filc_one_thread_mode))
+        fugc_one_thread_collect_if_pending();
     filc_enter(my_thread);
 }
 
@@ -15077,6 +15149,10 @@ bool filc_native_zthread_create2(filc_thread* my_thread, filc_ptr callback_ptr, 
                                  filc_ptr zthread_ptr, filc_ptr tid_ptr)
 {
     FILC_CHECK(
+        !filc_one_thread_mode,
+        NULL,
+        "cannot create threads in one-thread mode.");
+    FILC_CHECK(
         filc_did_run_deferred_global_ctors,
         NULL,
         "cannot create threads before global constructors have started being run.");
@@ -15266,6 +15342,30 @@ char* filc_thread_get_end_of_space_with_guard_page_with_size(filc_thread* my_thr
     }
     filc_thread_destroy_space_with_guard_page(my_thread);
     size_t size = pas_round_up_to_power_of_2(desired_size, pas_page_malloc_alignment());
+    if (filc_one_thread_mode) {
+        /* One-thread mode (OSSV-1337): no mprotect to no access, which the model that OSS Verify's
+           check 2 reads does not cover. Map the space and the guard page with no access, then map
+           the space read-write over it with MAP_FIXED, as the mode's stack is made. The guard page
+           keeps no access. */
+        size_t page = pas_page_malloc_alignment();
+        char* space = (char*)mmap(pas_page_malloc_take_mmap_hint(size + page), size + page, PROT_NONE,
+                                  MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        PAS_ASSERT(space != (char*)MAP_FAILED);
+        PAS_ASSERT(pas_is_aligned((uintptr_t)space, page));
+        PAS_ASSERT(mmap(space, size, PROT_READ | PROT_WRITE,
+                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == space);
+        /* filc_thread_destroy_space_with_guard_page() frees it with pas_page_malloc_deallocate(),
+           which takes the size off this count. */
+        pas_page_malloc_num_allocated_bytes += size + page;
+        my_thread->space_with_guard_page = space;
+        my_thread->guard_page = space + size;
+        if (verbose) {
+            pas_log("created new space with guard page (one-thread mode): %p, guard page: %p\n",
+                    my_thread->space_with_guard_page,
+                    my_thread->guard_page);
+        }
+        return space + size;
+    }
     pas_aligned_allocation_result result = pas_page_malloc_try_allocate_without_deallocating_padding(
         size + pas_page_malloc_alignment(), pas_alignment_create_trivial(), pas_committed);
     PAS_ASSERT(!result.left_padding_size);
@@ -15763,6 +15863,11 @@ unsigned filc_native_zmath_getcw(filc_thread* my_thread)
     unsigned long result;
     asm volatile ("mrs %0, fpcr" : "=r"(result));
     return (unsigned)result;
+#elif defined(__riscv)
+    /* glibc's _FPU_GETCW on RISC-V reads the whole fcsr (frm and fflags). */
+    unsigned result;
+    asm volatile ("frcsr %0" : "=r"(result));
+    return result;
 #else
     filc_internal_panic(NULL, "zmath_getcw not implemented on this architecture.");
 #endif
@@ -15775,6 +15880,8 @@ void filc_native_zmath_setcw(filc_thread* my_thread, unsigned cw)
     asm volatile ("fldcw %0" : : "m"(cw));
 #elif defined(__aarch64__)
     asm volatile ("msr fpcr, %0" : : "r"((unsigned long)cw));
+#elif defined(__riscv)
+    asm volatile ("fscsr %0" : : "r"(cw));
 #else
     PAS_UNUSED_PARAM(cw);
     filc_internal_panic(NULL, "zmath_setcw not implemented on this architecture.");
