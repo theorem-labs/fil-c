@@ -63,9 +63,11 @@ libunwind. In the one-thread mode, `std::thread` stops the program with a Fil-C 
 
 writes `/opt/filc` as a tar.gz with the same bytes on each run: the clang with `clang` and `clang++` links, its
 resource directory, the libc++ headers in `llvm/include`, the pizfix with libc++ and libc++abi, `filc.cfg` with the
-riscv64 flags for `clang --config=/opt/filc/filc.cfg`, and `SOURCE`, which names this repository, its commit and the
-SHA-256 of each file. It needs all the steps of `build_riscv64.sh`, `cxx` included. It holds no lld: the image's own
-LLD 20.1.8 links the same bytes as this fork's lld, except the linker's name in `.comment`.
+riscv64 flags for `clang --config=/opt/filc/filc.cfg`, the license texts `LLVM-LICENSE.txt`, `PAS-LICENSE.txt` and
+`MUSL-LICENSE.txt` (as upstream Fil-C names them; from `LLVM-LICENSE.txt`, `libpas/LICENSE.txt` and
+`projects/yolomusl/COPYRIGHT`), and `SOURCE`, which names this repository, its commit and the SHA-256 of each file. It
+needs all the steps of `build_riscv64.sh`, `cxx` included. It holds no lld: the image's own LLD 20.1.8 links the same
+bytes as this fork's lld, except the linker's name in `.comment`.
 
 The workflow `.github/workflows/ossv-toolchain-layer.yaml` makes the layer of one commit on two GitHub runners
 (ubuntu-24.04) and fails unless the two are the same bytes; when they differ, it names the entries and files that

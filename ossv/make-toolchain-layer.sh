@@ -21,6 +21,11 @@
 #   opt/filc/pizfix/                 the pizfix; the links of pizfix/os-include to the host's kernel headers are
 #                                    replaced by copies of those headers
 #   opt/filc/filc.cfg                the riscv64 flags: /opt/filc/llvm/bin/clang --config=/opt/filc/filc.cfg ...
+#   opt/filc/LLVM-LICENSE.txt        the license texts, named as upstream Fil-C names them (README.md, "License"),
+#   opt/filc/PAS-LICENSE.txt         each from the commit packed (HEAD): LLVM-LICENSE.txt (clang, LLVM, libc++,
+#   opt/filc/MUSL-LICENSE.txt        libc++abi, libunwind, compiler-rt), libpas/LICENSE.txt as PAS-LICENSE.txt (the
+#                                    runtime), and projects/yolomusl/COPYRIGHT as MUSL-LICENSE.txt (musl); the script
+#                                    fails unless projects/usermusl/COPYRIGHT is the same text
 #   opt/filc/SOURCE                  the repository, the commit of the checkout this script is in, the commit that
 #                                    clang was built at, and the SHA-256 of every other file; check with
 #                                    sed '1,/^$/d' /opt/filc/SOURCE | (cd /opt/filc && sha256sum -c --quiet)
@@ -82,6 +87,17 @@ if [ -n "$(git -C "$src" status --porcelain --untracked-files=no)" ]; then
     [ "${FILC_LAYER_ALLOW_DIRTY:-0}" = 1 ] || fail "$src has changes to tracked files; commit them first"
     commit="$commit, with changes to tracked files"
 fi
+
+# The license texts that go with the binaries: <name in the layer>:<path at HEAD>.
+licenses="LLVM-LICENSE.txt:LLVM-LICENSE.txt PAS-LICENSE.txt:libpas/LICENSE.txt"
+licenses="$licenses MUSL-LICENSE.txt:projects/yolomusl/COPYRIGHT"
+for license in $licenses; do
+    git -C "$src" rev-parse --quiet --verify "HEAD:${license#*:}" > /dev/null || fail "HEAD has no ${license#*:}"
+done
+[ "$(git -C "$src" rev-parse --quiet --verify HEAD:projects/usermusl/COPYRIGHT || true)" = \
+  "$(git -C "$src" rev-parse HEAD:projects/yolomusl/COPYRIGHT)" ] \
+    || fail "projects/usermusl/COPYRIGHT is not the same text as projects/yolomusl/COPYRIGHT, so MUSL-LICENSE.txt" \
+        "would not cover both musl copies"
 
 # clang's sources: what build_riscv64.sh's clang step builds (LLVM with clang and lld) and reads.
 clang_sources="llvm clang lld cmake third-party libunwind build_riscv64.sh"
@@ -160,6 +176,10 @@ cat > "$root/filc.cfg" <<'CFG'
 -static -no-pie
 -Wl,--gc-sections
 CFG
+
+for license in $licenses; do
+    git -C "$src" cat-file blob "HEAD:${license#*:}" > "$root/${license%%:*}" || fail "cannot read HEAD:${license#*:}"
+done
 
 find "$root" -type d -exec chmod 0755 {} +
 find "$root" -type f -perm -u+x -exec chmod 0755 {} +
